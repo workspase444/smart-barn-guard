@@ -585,16 +585,19 @@ fun SimpleHomeTab(
     // Full Per-Camera Control Bottom Sheet (Clean Progressive Disclosure!)
     sheetCam?.let { currentCam ->
         val latest = status.cameras.find { it.id == currentCam.id } ?: currentCam
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         ModalBottomSheet(
             onDismissRequest = { sheetCam = null },
+            sheetState = sheetState,
             containerColor = CardBg
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp)
-                    .padding(bottom = 28.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
+                    .padding(bottom = 32.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text(latest.name, fontWeight = FontWeight.Bold, fontSize = 18.sp, color = TextMain)
                 Text("اختر وظيفة هذه الكاميرا:", fontSize = 13.sp, color = TextMuted)
