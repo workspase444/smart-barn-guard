@@ -5,6 +5,7 @@ import android.graphics.BitmapFactory
 import com.sheepguard.app.data.CameraInfo
 import com.sheepguard.app.data.CameraPreset
 import com.sheepguard.app.data.CameraTestResult
+import com.sheepguard.app.data.GateJobStatus
 import com.sheepguard.app.data.GuardEvent
 import com.sheepguard.app.data.NormPoint
 import com.sheepguard.app.data.OnDemandCountResult
@@ -247,18 +248,82 @@ class ServerClient {
         camId: String,
         denseFlockMode: Boolean? = null,
         pointMode: Boolean? = null,
-        roiYMin: Double? = null
+        roiYMin: Double? = null,
+        gateInDirection: String? = null
     ): Boolean {
         val url = "${normalizeBaseUrl(baseUrl)}/api/cameras/$camId/mode"
         val json = JSONObject()
         denseFlockMode?.let { json.put("dense_flock_mode", it) }
         pointMode?.let { json.put("point_mode", it) }
         roiYMin?.let { json.put("roi_y_min", it) }
+        gateInDirection?.let { json.put("gate_in_direction", it) }
         val req = Request.Builder()
             .url(url)
             .post(json.toString().toRequestBody(jsonMediaType))
             .build()
         apiClient.newCall(req).execute().use { return it.isSuccessful }
+    }
+
+    fun startCameraRecording(baseUrl: String, camId: String): Pair<Boolean, String?> {
+        val url = "${normalizeBaseUrl(baseUrl)}/api/cameras/$camId/record/start"
+        val req = Request.Builder().url(url).post("{}".toRequestBody(jsonMediaType)).build()
+        apiClient.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string() ?: "{}"
+            val obj = JSONObject(raw)
+            return if (resp.isSuccessful && obj.optBoolean("ok", false)) {
+                true to null
+            } else {
+                false to obj.optString("detail", obj.optString("error", "تعذر بدء التسجيل"))
+            }
+        }
+    }
+
+    fun stopCameraRecording(baseUrl: String, camId: String): GateJobStatus? {
+        val url = "${normalizeBaseUrl(baseUrl)}/api/cameras/$camId/record/stop"
+        val req = Request.Builder().url(url).post("{}".toRequestBody(jsonMediaType)).build()
+        countClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return null
+            val raw = resp.body?.string() ?: return null
+            return parseGateJob(JSONObject(raw))
+        }
+    }
+
+    fun uploadGateVideo(baseUrl: String, videoBytes: ByteArray, fileName: String, camId: String? = null): GateJobStatus? {
+        val base = normalizeBaseUrl(baseUrl)
+        val url = if (!camId.isNullOrBlank()) "$base/api/gate/count-video?camera_id=$camId" else "$base/api/gate/count-video"
+        val body = MultipartBody.Builder()
+            .setType(MultipartBody.FORM)
+            .addFormDataPart("file", fileName, videoBytes.toRequestBody("video/mp4".toMediaType()))
+            .build()
+        val req = Request.Builder().url(url).post(body).build()
+        countClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return null
+            val raw = resp.body?.string() ?: return null
+            return parseGateJob(JSONObject(raw))
+        }
+    }
+
+    fun fetchGateJobStatus(baseUrl: String, jobId: String): GateJobStatus? {
+        val url = "${normalizeBaseUrl(baseUrl)}/api/gate/jobs/$jobId"
+        val req = Request.Builder().url(url).get().build()
+        apiClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return null
+            val raw = resp.body?.string() ?: return null
+            return parseGateJob(JSONObject(raw))
+        }
+    }
+
+    private fun parseGateJob(o: JSONObject): GateJobStatus {
+        return GateJobStatus(
+            jobId = o.optString("job_id", ""),
+            status = o.optString("status", "idle"),
+            progress = o.optInt("progress", 0),
+            sheepIn = o.optInt("sheep_in", 0),
+            sheepOut = o.optInt("sheep_out", 0),
+            netEntered = o.optInt("net_entered", 0),
+            elapsedSec = o.optDouble("elapsed_sec", 0.0),
+            message = o.optString("message", "")
+        )
     }
 
     fun resetCameraCounts(baseUrl: String, camId: String): Boolean {
@@ -548,11 +613,16 @@ class ServerClient {
                         liveSheep = c.optInt("live_sheep", 0),
                         sheepIn = c.optInt("sheep_in", 0),
                         sheepOut = c.optInt("sheep_out", 0),
-                        intruderActive = c.optBoolean("intruder_active", false)
+                        intruderActive = c.optBoolean("intruder_active", false),
+                        recordingActive = c.optBoolean("recording_active", false),
+                        recordingElapsedSec = c.optDouble("recording_elapsed_sec", 0.0),
+                        gateInDirection = c.optString("gate_in_direction", "left_to_right")
                     )
                 )
             }
         }
+        val activeJobObj = obj.optJSONObject("active_gate_job")
+        val activeJob = activeJobObj?.let { parseGateJob(it) }
         return ServerStatus(
             status = obj.optString("status", "idle"),
             modelReady = obj.optBoolean("model_ready", false),
@@ -572,6 +642,10 @@ class ServerClient {
             lastInferenceMs = obj.optDouble("last_inference_ms", 0.0),
             aiFramesProcessed = obj.optInt("ai_frames_processed", 0),
             aiFramesSkipped = obj.optInt("ai_frames_skipped", 0),
+            recordingActive = obj.optBoolean("recording_active", false),
+            recordingElapsedSec = obj.optDouble("recording_elapsed_sec", 0.0),
+            gateInDirection = obj.optString("gate_in_direction", "left_to_right"),
+            activeGateJob = activeJob,
             cameras = cams
         )
     }

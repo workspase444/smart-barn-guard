@@ -64,6 +64,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import androidx.core.content.FileProvider
 import com.sheepguard.app.data.CameraInfo
 import com.sheepguard.app.data.CameraPreset
 import com.sheepguard.app.data.ConnectionMode
@@ -71,6 +72,7 @@ import com.sheepguard.app.data.GuardEvent
 import com.sheepguard.app.data.NormPoint
 import com.sheepguard.app.data.ServerStatus
 import com.sheepguard.app.ui.MainViewModel
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -133,7 +135,8 @@ private fun friendlyStatus(raw: String): String = when (raw) {
 
 private fun friendlyRole(role: String): String = when (role.lowercase()) {
     "count", "barn" -> "عدّ الغنم فقط"
-    "thief", "gate" -> "حراسة من السارق"
+    "gate" -> "عدّ دخول الباب (مجاني)"
+    "thief" -> "حراسة من السارق"
     "off" -> "متوقفة"
     else -> "عدّ + حراسة"
 }
@@ -352,7 +355,14 @@ fun SimpleHomeTab(
     onGoToLive: (String?) -> Unit,
     onGoToCameras: () -> Unit
 ) {
+    val ctx = LocalContext.current
     val haptic = LocalHapticFeedback.current
+    val gateRecActive by vm.gateRecordingActive.collectAsState()
+    val gateRecSec by vm.gateRecordingSeconds.collectAsState()
+    val gateJob by vm.activeGateJob.collectAsState()
+    val isRecording = gateRecActive || status.recordingActive
+    val isGateJobRunning = gateJob?.status == "running"
+
     val animatedCount by animateIntAsState(
         targetValue = status.liveSheep,
         animationSpec = tween(350),
@@ -362,6 +372,20 @@ fun SimpleHomeTab(
         if (uri != null) {
             val countCam = status.cameras.firstOrNull { it.role != "thief" && it.role != "off" }?.id ?: "cam_1"
             vm.countImageFromPhoneUri(uri, useSahi = true, camId = countCam)
+        }
+    }
+    val videoPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) {
+            val gateCam = status.cameras.firstOrNull { it.role != "thief" && it.role != "off" }?.id ?: "cam_1"
+            vm.uploadGateVideoUri(uri, camId = gateCam)
+        }
+    }
+    var pendingVideoUri by remember { mutableStateOf<android.net.Uri?>(null) }
+    val captureVideoLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CaptureVideo()) { ok ->
+        val uri = pendingVideoUri
+        if (ok && uri != null) {
+            val gateCam = status.cameras.firstOrNull { it.role != "thief" && it.role != "off" }?.id ?: "cam_1"
+            vm.uploadGateVideoUri(uri, camId = gateCam)
         }
     }
 
@@ -423,87 +447,127 @@ fun SimpleHomeTab(
             }
 
             Text(
-                if (hasCountingSource) {
-                    "اضغط الزر بالأسفل لأخذ لقطة وعدّ جميع الأغنام الآن."
-                } else {
-                    "يمكنك عدّ الغنم من صورة في هاتفك فوراً، أو ربط كاميرا الحظيرة."
+                when {
+                    isRecording -> "التسجيل جارٍ من كاميرا الباب... اضغط انتهاء فور اكتمال دخول القطيع."
+                    isGateJobRunning -> (gateJob?.message ?: "جاري تحليل فيديو الدخول...")
+                    hasCountingSource -> "سجّل فيديو دخول الغنم واضغط انتهاء لحساب الصافي (دخل − خرج) بدون استهلاك Modal."
+                    else -> "سجّل فيديو دخول الغنم بكاميرا هاتفك، أو اربط كاميرا الباب."
                 },
                 fontSize = 13.sp,
-                color = TextMuted
+                color = if (isRecording) Color(0xFFFCA5A5) else TextMuted
             )
 
-            AnimatedVisibility(visible = counting) {
-                LinearProgressIndicator(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(5.dp)
-                        .clip(RoundedCornerShape(4.dp)),
-                    color = PrimaryGreen,
-                    trackColor = CardBg
-                )
+            AnimatedVisibility(visible = counting || isGateJobRunning) {
+                if (isGateJobRunning) {
+                    LinearProgressIndicator(
+                        progress = { ((gateJob?.progress ?: 5).coerceIn(5, 100)) / 100f },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(4.dp)),
+                        color = PrimaryGreen,
+                        trackColor = CardBg
+                    )
+                } else {
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(5.dp)
+                            .clip(RoundedCornerShape(4.dp)),
+                        color = PrimaryGreen,
+                        trackColor = CardBg
+                    )
+                }
             }
+
+            val recTotalSec = maxOf(gateRecSec, status.recordingElapsedSec.roundToInt())
+            val recTimerLabel = String.format(Locale.US, "%02d:%02d", recTotalSec / 60, recTotalSec % 60)
 
             Button(
                 onClick = {
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    if (hasCountingSource) {
-                        vm.triggerOnDemandCount(null, true)
-                    } else {
-                        photoPicker.launch("image/*")
+                    when {
+                        isRecording -> vm.stopGateRecordingAndCount()
+                        hasCountingSource -> vm.startGateRecording()
+                        else -> {
+                            val outFile = File(ctx.cacheDir, "gate_${System.currentTimeMillis()}.mp4")
+                            val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", outFile)
+                            pendingVideoUri = uri
+                            captureVideoLauncher.launch(uri)
+                        }
                     }
                 },
-                enabled = !counting,
+                enabled = !counting && !isGateJobRunning,
                 modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 52.dp),
                 shape = RoundedCornerShape(14.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = PrimaryGreen)
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (isRecording) AlertRed else PrimaryGreen
+                )
             ) {
                 Icon(
-                    imageVector = if (hasCountingSource) Icons.Rounded.AutoAwesome else Icons.Rounded.PhotoLibrary,
+                    imageVector = when {
+                        isRecording -> Icons.Rounded.StopCircle
+                        hasCountingSource -> Icons.Rounded.FiberManualRecord
+                        else -> Icons.Rounded.Videocam
+                    },
                     contentDescription = null,
-                    tint = Color(0xFF052E16),
+                    tint = if (isRecording) Color.White else Color(0xFF052E16),
                     modifier = Modifier.size(20.dp)
                 )
                 Spacer(Modifier.width(8.dp))
                 Text(
                     when {
-                        counting -> "جاري عدّ الغنم الآن..."
-                        hasCountingSource -> "احسب الغنم الآن"
-                        else -> "عدّ الغنم من صورة بهاتفي"
+                        isRecording -> "انتهاء وحساب كم دخل ($recTimerLabel)"
+                        isGateJobRunning -> "جاري حساب الدخول (${gateJob?.progress ?: 0}%)..."
+                        counting -> "جاري عدّ الصورة..."
+                        hasCountingSource -> "بدء تسجيل دخول الغنم"
+                        else -> "تسجيل فيديو دخول الغنم"
                     },
                     fontSize = 15.sp,
                     fontWeight = FontWeight.Bold,
-                    color = Color(0xFF052E16)
+                    color = if (isRecording) Color.White else Color(0xFF052E16)
                 )
             }
 
-            if (hasCountingSource || status.sheepIn > 0 || status.sheepOut > 0) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TextButton(
+                    onClick = { videoPicker.launch("video/*") },
+                    enabled = !counting && !isGateJobRunning && !isRecording,
+                    modifier = Modifier.defaultMinSize(minHeight = 44.dp)
                 ) {
-                    if (hasCountingSource) {
-                        TextButton(
-                            onClick = { photoPicker.launch("image/*") },
-                            enabled = !counting,
-                            modifier = Modifier.defaultMinSize(minHeight = 44.dp)
-                        ) {
-                            Icon(Icons.Rounded.PhotoCamera, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("عدّ من صورة أخرى", fontSize = 13.sp, color = PrimarySky)
-                        }
-                    } else {
-                        Spacer(Modifier.width(1.dp))
-                    }
-
-                    if (status.sheepIn > 0 || status.sheepOut > 0) {
-                        Text(
-                            "البوابة: دخل ${status.sheepIn} • خرج ${status.sheepOut}",
-                            fontSize = 12.sp,
-                            color = TextMuted
-                        )
-                    }
+                    Icon(Icons.Rounded.VideoLibrary, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text("حساب فيديو MP4", fontSize = 12.sp, color = PrimarySky)
                 }
+
+                TextButton(
+                    onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        if (hasCountingSource) {
+                            vm.triggerOnDemandCount(null, true)
+                        } else {
+                            photoPicker.launch("image/*")
+                        }
+                    },
+                    enabled = !counting && !isGateJobRunning && !isRecording,
+                    modifier = Modifier.defaultMinSize(minHeight = 44.dp)
+                ) {
+                    Icon(Icons.Rounded.PhotoCamera, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text(if (hasCountingSource) "عدّ لقطة القطيع" else "عدّ من صورة", fontSize = 12.sp, color = TextMuted)
+                }
+            }
+
+            if (status.sheepIn > 0 || status.sheepOut > 0) {
+                Text(
+                    "البوابة: دخل ${status.sheepIn} • خرج ${status.sheepOut} • الصافي ${status.barnBalance} (بدون Modal)",
+                    fontSize = 12.sp,
+                    color = Color(0xFF86EFAC)
+                )
             }
         }
 
@@ -653,7 +717,8 @@ fun SimpleHomeTab(
                 Text("اختر وظيفة هذه الكاميرا:", fontSize = 13.sp, color = TextMuted)
 
                 listOf(
-                    Triple("count", "عدّ الغنم فقط", "تعدّ الأغنام عند الضغط على زر العدّ بدون استهلاك مستمر"),
+                    Triple("gate", "عدّ دخول الباب بالفيديو (مجاني)", "يحسب صافي الداخلين من الباب ويطرح من خرج بدون Modal"),
+                    Triple("count", "عدّ القطيع بالصورة", "تعدّ الأغنام عند الضغط بدون استهلاك مستمر"),
                     Triple("thief", "حراسة من السارق فقط", "تراقب طوال الوقت وتنبهك بصورة أي متسلل"),
                     Triple("both", "عدّ + حراسة معاً", "تجمع بين الحراسة والعدّ في نفس الكاميرا"),
                     Triple("off", "إيقاف هذه الكاميرا مؤقتاً", "لا تراقب ولا تحسب حتى تعيد تشغيلها")
@@ -933,6 +998,22 @@ fun SimpleLiveTab(vm: MainViewModel, status: ServerStatus, counting: Boolean) {
                             label = { Text("منطقة السارق", fontSize = 12.sp) }
                         )
                     }
+                    OutlinedButton(
+                        onClick = {
+                            val curDir = activeCam?.gateInDirection ?: status.gateInDirection
+                            vm.flipGateDirection(targetId, curDir)
+                        },
+                        modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 44.dp)
+                    ) {
+                        val curDir = activeCam?.gateInDirection ?: status.gateInDirection
+                        Icon(Icons.Rounded.SwapHoriz, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            if (curDir == "left_to_right") "اتجاه الدخول: يسار ➔ يمين (اضغط للعكس)"
+                            else "اتجاه الدخول: يمين ➔ يسار (اضغط للعكس)",
+                            fontSize = 12.sp
+                        )
+                    }
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         if (gatePts.size == 2 || roiPts.size >= 3) {
                             Button(
@@ -1151,7 +1232,8 @@ fun SimpleCamerasWizardTab(
                 Text("1. ماذا تريد أن تفعل هذه الكاميرا؟", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = TextMain)
 
                 listOf(
-                    Triple("count", "عدّ الغنم فقط", "تعدّ القطيع عندما تضغط على زر العدّ فقط"),
+                    Triple("gate", "عدّ دخول الباب بالفيديو (مجاني)", "يسجّل فيديو عند دخول الغنم ويحسب الصافي بدون تكلفة Modal"),
+                    Triple("count", "عدّ القطيع بالصورة", "تعدّ القطيع داخل الزريبة بصورة واحدة عالية الدقة"),
                     Triple("thief", "حراسة من السارق فقط", "تراقب الحظيرة وترسل إنذاراً فورياً عند دخول شخص"),
                     Triple("both", "العدّ والحراسة معاً", "تقوم بالوظيفتين معاً من نفس الكاميرا")
                 ).forEach { (roleId, title, desc) ->
@@ -1160,6 +1242,7 @@ fun SimpleCamerasWizardTab(
                         onClick = {
                             chosenRole = roleId
                             camName = when (roleId) {
+                                "gate" -> "كاميرا الباب"
                                 "count" -> "كاميرا القطيع"
                                 "thief" -> "كاميرا الحراسة"
                                 else -> "الكاميرا الشاملة"

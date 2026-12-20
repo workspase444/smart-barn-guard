@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 import threading
 import time
 from typing import Any, Dict, List, Optional
@@ -7,7 +8,16 @@ from typing import Any, Dict, List, Optional
 import cv2
 import numpy as np
 
-from .config import AppConfig, CameraConfig, is_cloud_cpu_only, normalize_camera_role, save_config
+from .config import (
+    AppConfig,
+    CameraConfig,
+    DATA_DIR,
+    GateLine,
+    MODELS_DIR,
+    is_cloud_cpu_only,
+    normalize_camera_role,
+    save_config,
+)
 from .database import Database
 from .detector import Detection, HighAccuracyGpuDetector, MotionGate, OnnxYoloDetector
 from .notifier import Notifier
@@ -24,6 +34,7 @@ class DetectorManager:
         self._lock = threading.Lock()
         self.cfg = cfg
         self.detector = self._build(cfg)
+        self._fast_gate_det: Optional[OnnxYoloDetector] = None
 
     def _build(self, cfg: AppConfig):
         if cfg.detector_backend in ("gpu_rtdetr", "gpu_yolo11m"):
@@ -116,6 +127,46 @@ class DetectorManager:
                 target_classes=target_classes,
             )
 
+    def infer_gate_frame(self, frame_bgr: np.ndarray, app_cfg: AppConfig) -> List[Detection]:
+        """Fast sheep-only detection optimized for sequential gate-entry video analysis (no Modal)."""
+        with self._lock:
+            if is_cloud_cpu_only():
+                onnx_416 = MODELS_DIR / "yolo11n_416.onnx"
+                if self._fast_gate_det is None and onnx_416.exists():
+                    self._fast_gate_det = OnnxYoloDetector(
+                        model_path=str(onnx_416),
+                        input_size=416,
+                        conf_threshold=app_cfg.conf_threshold,
+                        person_conf_threshold=app_cfg.person_conf_threshold,
+                        iou_threshold=app_cfg.iou_threshold,
+                        auto_night_enhance=app_cfg.auto_night_enhance,
+                    )
+                if self._fast_gate_det is not None and self._fast_gate_det.is_ready:
+                    return self._fast_gate_det.detect(
+                        frame_bgr,
+                        app_cfg.conf_threshold,
+                        app_cfg.person_conf_threshold,
+                        app_cfg.iou_threshold,
+                        target_classes=(18,),
+                    )
+            if not self.detector.is_ready:
+                return []
+            if isinstance(self.detector, HighAccuracyGpuDetector):
+                return self.detector.detect(
+                    frame_bgr,
+                    app_cfg.conf_threshold,
+                    app_cfg.person_conf_threshold,
+                    app_cfg.iou_threshold,
+                    target_classes=(18,),
+                )
+            return self.detector.detect(
+                frame_bgr,
+                app_cfg.conf_threshold,
+                app_cfg.person_conf_threshold,
+                app_cfg.iou_threshold,
+                target_classes=(18,),
+            )
+
 
 class CameraWorker:
     """Dedicated capture, MotionGate, tracking, and on-demand stream encoding for one camera."""
@@ -157,6 +208,12 @@ class CameraWorker:
         self.ai_frames_skipped: int = 0
         self._last_analysis: Optional[AnalysisResult] = None
         self._last_ai_time: float = 0.0
+        self._recording_active: bool = False
+        self._recording_path: Optional[Path] = None
+        self._recording_writer: Optional[cv2.VideoWriter] = None
+        self._recording_started_at: float = 0.0
+        self._recording_frames: int = 0
+        self._last_rec_frame_at: float = 0.0
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -273,10 +330,72 @@ class CameraWorker:
             self.manager.db.reset_camera_counters(self.cam_cfg.id)
         self.manager.broadcast_status()
 
+    def start_recording(self) -> Dict[str, Any]:
+        with self._lock:
+            if not (self.cam_cfg.video_source or "").strip():
+                return {"ok": False, "error": "لا توجد كاميرا مربوطة للتسجيل"}
+            if self._recording_active and self._recording_path is not None:
+                return {
+                    "ok": True,
+                    "recording_active": True,
+                    "recording_path": str(self._recording_path),
+                    "recording_elapsed_sec": round(max(0.0, time.time() - self._recording_started_at), 1),
+                }
+            videos_dir = DATA_DIR / "videos"
+            videos_dir.mkdir(parents=True, exist_ok=True)
+            out_path = videos_dir / f"gate_rec_{self.cam_cfg.id}_{int(time.time())}.mp4"
+            self._recording_path = out_path
+            self._recording_writer = None
+            self._recording_started_at = time.time()
+            self._recording_frames = 0
+            self._last_rec_frame_at = 0.0
+            self._recording_active = True
+        self.manager.broadcast_status()
+        return {"ok": True, "recording_active": True, "recording_path": str(out_path)}
+
+    def stop_recording(self) -> Optional[Path]:
+        with self._lock:
+            self._recording_active = False
+            writer = self._recording_writer
+            self._recording_writer = None
+            path = self._recording_path
+            frames = self._recording_frames
+        if writer is not None:
+            try:
+                writer.release()
+            except Exception:
+                pass
+        self.manager.broadcast_status()
+        if path is not None and path.exists() and frames > 0:
+            return path
+        return None
+
+    def _write_recording_frame_if_active(self, frame: np.ndarray) -> None:
+        now = time.time()
+        with self._lock:
+            if not self._recording_active or self._recording_path is None:
+                return
+            if (now - self._last_rec_frame_at) < 0.095:  # ~10 FPS crisp recording
+                return
+            self._last_rec_frame_at = now
+            rec_frame = frame
+            fh, fw = frame.shape[:2]
+            if fw > 960:
+                rec_frame = cv2.resize(frame, (960, int(fh * (960.0 / fw))), interpolation=cv2.INTER_AREA)
+            rh, rw = rec_frame.shape[:2]
+            if self._recording_writer is None:
+                fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+                self._recording_writer = cv2.VideoWriter(str(self._recording_path), fourcc, 10.0, (rw, rh))
+            writer = self._recording_writer
+            if writer is not None and writer.isOpened():
+                writer.write(rec_frame)
+                self._recording_frames += 1
+
     def get_status(self) -> Dict[str, Any]:
         with self._lock:
             c = self.cam_cfg
             app_cfg = self.manager.cfg
+            rec_elapsed = round(max(0.0, time.time() - self._recording_started_at), 1) if self._recording_active else 0.0
             return {
                 "id": c.id,
                 "name": c.name,
@@ -301,6 +420,10 @@ class CameraWorker:
                 "ai_frames_skipped": self.ai_frames_skipped,
                 "stream_viewers": self._stream_viewers,
                 "last_modal_count_at": self._last_modal_count_at,
+                "recording_active": self._recording_active,
+                "recording_elapsed_sec": rec_elapsed,
+                "recording_frames": self._recording_frames,
+                "gate_in_direction": c.gate_line.in_direction,
             }
 
     def _release_capture(self) -> None:
@@ -344,6 +467,18 @@ class CameraWorker:
             cv2.line(out, p1, p2, (255, 200, 0), 2)
             cv2.circle(out, p1, 5, (255, 200, 0), -1)
             cv2.circle(out, p2, 5, (255, 200, 0), -1)
+            # Draw entry arrow indicator perpendicular to gate line
+            mx, my = (p1[0] + p2[0]) // 2, (p1[1] + p2[1]) // 2
+            dx, dy = p2[0] - p1[0], p2[1] - p1[1]
+            ln = max(1.0, float((dx * dx + dy * dy) ** 0.5))
+            # Match tracker canonical direction: vertical -> right, horizontal -> down for left_to_right
+            if abs(dy) >= abs(dx):
+                nx, ny = (1.0, 0.0)
+            else:
+                nx, ny = (0.0, 1.0)
+            sign = 1.0 if cam_cfg.gate_line.in_direction == "left_to_right" else -1.0
+            tip = (int(mx + nx * sign * 28), int(my + ny * sign * 28))
+            cv2.arrowedLine(out, (mx, my), tip, (34, 197, 94), 2, tipLength=0.4)
 
         if res is not None:
             sheep_idx = 0
@@ -467,9 +602,13 @@ class CameraWorker:
                     with self._lock:
                         self._latest_raw_jpeg = raw_jpg
 
+            self._write_recording_frame_if_active(frame)
+
             # Dedicated counting cameras skip 24/7 AI inference and count on demand via POST /count
             if role == "count":
-                self.status_text = "on_demand_ready" if self._last_modal_count_at == 0.0 else "counted_on_demand"
+                self.status_text = "recording" if self._recording_active else (
+                    "on_demand_ready" if self._last_modal_count_at == 0.0 else "counted_on_demand"
+                )
                 if (now - self._last_ai_time) >= 1.5:
                     self._last_ai_time = now
                     with self._lock:
@@ -484,7 +623,7 @@ class CameraWorker:
                             with self._lock:
                                 self._latest_jpeg = buf.tobytes()
                                 self._latest_jpeg_seq += 1
-                time.sleep(0.25 if self._static_image is None else 0.6)
+                time.sleep(0.09 if self._recording_active else (0.25 if self._static_image is None else 0.6))
                 continue
 
             ai_interval = 1.0 / max(0.5, app_cfg.target_ai_fps)
@@ -501,7 +640,7 @@ class CameraWorker:
             run_ai = (not app_cfg.motion_gate_enabled) or has_motion or (self._last_analysis is None)
 
             if run_ai and self.manager.detector_mgr.is_ready:
-                target_classes = (0,) if role == "thief" else None
+                target_classes = (0,) if role == "thief" else ((18,) if role == "gate" else None)
                 t0 = time.perf_counter()
                 dets = self.manager.detector_mgr.infer(frame, cam_cfg, app_cfg, target_classes=target_classes)
                 self.last_inference_ms = (time.perf_counter() - t0) * 1000.0
@@ -608,6 +747,8 @@ class MultiCameraManager:
         self.detector_mgr = DetectorManager(cfg)
         self._lock = threading.Lock()
         self.workers: Dict[str, CameraWorker] = {}
+        self._gate_jobs: Dict[str, Dict[str, Any]] = {}
+        self._active_gate_job_id: Optional[str] = None
         for cam in cfg.cameras:
             self.workers[cam.id] = CameraWorker(cam, self)
 
@@ -774,6 +915,198 @@ class MultiCameraManager:
             save_config(self.cfg)
         self.broadcast_status()
 
+    def get_gate_job(self, job_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            j = self._gate_jobs.get(job_id)
+            return dict(j) if j is not None else None
+
+    def get_active_gate_job(self) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            if not self._active_gate_job_id:
+                return None
+            j = self._gate_jobs.get(self._active_gate_job_id)
+            return dict(j) if j is not None else None
+
+    def start_gate_video_job(
+        self,
+        video_path: Path,
+        cam_id: Optional[str] = None,
+        delete_after: bool = True,
+    ) -> Dict[str, Any]:
+        worker = self.get_worker(cam_id)
+        target_cam_id = worker.cam_cfg.id if worker is not None else (cam_id or "cam_1")
+        job_id = f"gate_{int(time.time() * 1000) % 1000000}"
+        job: Dict[str, Any] = {
+            "job_id": job_id,
+            "camera_id": target_cam_id,
+            "status": "running",
+            "progress": 0,
+            "frames_done": 0,
+            "frames_total": 0,
+            "sheep_in": 0,
+            "sheep_out": 0,
+            "net_entered": 0,
+            "elapsed_sec": 0.0,
+            "message": "جاري فحص فيديو الدخول وحساب الصافي بدون Modal...",
+            "error": None,
+        }
+        with self._lock:
+            self._gate_jobs[job_id] = job
+            self._active_gate_job_id = job_id
+        self.broadcast_status()
+        threading.Thread(
+            target=self._run_gate_video_job,
+            args=(job_id, Path(video_path), target_cam_id, delete_after),
+            name=f"GateJob-{job_id}",
+            daemon=True,
+        ).start()
+        return dict(job)
+
+    def _run_gate_video_job(
+        self,
+        job_id: str,
+        video_path: Path,
+        cam_id: str,
+        delete_after: bool,
+    ) -> None:
+        t_start = time.perf_counter()
+        try:
+            cap = cv2.VideoCapture(str(video_path))
+            if not cap.isOpened():
+                with self._lock:
+                    self._gate_jobs[job_id].update(
+                        {"status": "error", "error": "تعذّر قراءة ملف الفيديو", "message": "تعذّر قراءة ملف الفيديو"}
+                    )
+                self.broadcast_status()
+                return
+
+            src_fps = float(cap.get(cv2.CAP_PROP_FPS) or 25.0)
+            if src_fps <= 1.0 or src_fps > 120.0:
+                src_fps = 25.0
+            total_src = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+
+            sample_fps = 8.0 if is_cloud_cpu_only() else 12.0
+            step = max(1, int(round(src_fps / sample_fps)))
+            est_samples = max(1, total_src // step) if total_src > 0 else 0
+
+            worker = self.get_worker(cam_id)
+            cam_cfg = worker.cam_cfg if worker is not None else CameraConfig(id=cam_id, role="gate")
+            gate_line = cam_cfg.gate_line.model_copy(update={"enabled": True})
+            rule_cfg = self.cfg.model_copy(
+                update={
+                    "armed": False,
+                    "roi_polygon": [],
+                    "gate_line": gate_line,
+                }
+            )
+
+            tracker = SceneTracker(max_missed=14)
+            motion_gate = MotionGate()
+            sheep_in = 0
+            sheep_out = 0
+            frame_idx = 0
+            samples_done = 0
+            last_frame: Optional[np.ndarray] = None
+            last_res: Optional[AnalysisResult] = None
+
+            with self._lock:
+                self._gate_jobs[job_id]["frames_total"] = est_samples
+
+            while True:
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    break
+                if frame_idx % step != 0:
+                    frame_idx += 1
+                    continue
+                frame_idx += 1
+                samples_done += 1
+                last_frame = frame
+
+                moved, _ = motion_gate.check(frame, self.cfg.motion_threshold)
+                has_active_tracks = len(tracker._tracks) > 0
+                if moved or has_active_tracks or samples_done == 1:
+                    dets = self.detector_mgr.infer_gate_frame(frame, self.cfg)
+                    res = tracker.update(dets, rule_cfg)
+                    last_res = res
+                    sheep_in += res.new_sheep_in
+                    sheep_out += res.new_sheep_out
+
+                net_entered = max(0, sheep_in - sheep_out)
+                prog = min(99, int((samples_done * 100) / max(1, est_samples))) if est_samples > 0 else min(95, samples_done)
+                if samples_done % 5 == 0 or samples_done == 1:
+                    with self._lock:
+                        self._gate_jobs[job_id].update(
+                            {
+                                "progress": prog,
+                                "frames_done": samples_done,
+                                "sheep_in": sheep_in,
+                                "sheep_out": sheep_out,
+                                "net_entered": net_entered,
+                                "elapsed_sec": round(time.perf_counter() - t_start, 1),
+                                "message": f"جاري الحساب ({prog}%): دخل {sheep_in} • خرج {sheep_out} • الصافي {net_entered}",
+                            }
+                        )
+
+            cap.release()
+            net_entered = max(0, sheep_in - sheep_out)
+            elapsed = round(time.perf_counter() - t_start, 1)
+
+            if worker is not None:
+                with worker._lock:
+                    worker.total_in = sheep_in
+                    worker.total_out = sheep_out
+                    worker.live_sheep = net_entered
+                    worker.status_text = "counted_gate_video"
+                    self.db.set_camera_counter(worker.cam_cfg.id, "sheep_in", sheep_in)
+                    self.db.set_camera_counter(worker.cam_cfg.id, "sheep_out", sheep_out)
+                if last_frame is not None:
+                    vis = worker._draw_overlay(last_frame, cam_cfg.model_copy(update={"gate_line": gate_line}), last_res)
+                    vh, vw = vis.shape[:2]
+                    if vw > 960:
+                        vis = cv2.resize(vis, (960, int(vh * (960.0 / vw))), interpolation=cv2.INTER_AREA)
+                    ok_jpg, buf = cv2.imencode(".jpg", vis, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+                    if ok_jpg:
+                        with worker._lock:
+                            worker._latest_jpeg = buf.tobytes()
+                            worker._latest_jpeg_seq += 1
+                    self.notifier.save_snapshot(vis, prefix=f"gate_{worker.cam_cfg.id}")
+
+            msg = f"اكتمل عدّ دخول الباب: دخل {net_entered} خروف (دخل {sheep_in} • خرج {sheep_out})"
+            self.db.add_event(
+                "sheep_in",
+                msg,
+                metadata={"net_entered": net_entered, "sheep_in": sheep_in, "sheep_out": sheep_out, "elapsed_sec": elapsed},
+                camera_id=cam_id,
+            )
+            with self._lock:
+                self._gate_jobs[job_id].update(
+                    {
+                        "status": "done",
+                        "progress": 100,
+                        "frames_done": samples_done,
+                        "frames_total": max(samples_done, est_samples),
+                        "sheep_in": sheep_in,
+                        "sheep_out": sheep_out,
+                        "net_entered": net_entered,
+                        "elapsed_sec": elapsed,
+                        "message": msg,
+                    }
+                )
+            self.broadcast_status()
+        except Exception as exc:
+            with self._lock:
+                self._gate_jobs[job_id].update(
+                    {"status": "error", "error": str(exc), "message": f"خطأ أثناء فحص الفيديو: {exc}"}
+                )
+            self.broadcast_status()
+        finally:
+            if delete_after:
+                try:
+                    Path(video_path).unlink(missing_ok=True)
+                except Exception:
+                    pass
+
     def get_summary_status(self) -> Dict[str, Any]:
         cams = self.list_cameras_status()
         primary = cams[0] if cams else {}
@@ -783,6 +1116,7 @@ class MultiCameraManager:
         total_live = sum(c["live_sheep"] for c in cams)
         any_intruder = any(c["intruder_active"] for c in cams)
         all_armed = any(c["armed"] for c in cams)
+        any_recording = any(c.get("recording_active", False) for c in cams)
 
         summary = dict(primary)
         summary["cameras"] = cams
@@ -793,6 +1127,8 @@ class MultiCameraManager:
         summary["barn_balance"] = max(0, total_in - total_out)
         summary["intruder_active"] = any_intruder
         summary["armed"] = all_armed
+        summary["recording_active"] = any_recording
+        summary["active_gate_job"] = self.get_active_gate_job()
         return summary
 
     def broadcast_status(self) -> None:

@@ -5,6 +5,17 @@ data class NormPoint(
     val y: Float
 )
 
+data class GateJobStatus(
+    val jobId: String,
+    val status: String = "idle",
+    val progress: Int = 0,
+    val sheepIn: Int = 0,
+    val sheepOut: Int = 0,
+    val netEntered: Int = 0,
+    val elapsedSec: Double = 0.0,
+    val message: String = ""
+)
+
 data class CameraInfo(
     val id: String,
     val name: String,
@@ -17,7 +28,10 @@ data class CameraInfo(
     val liveSheep: Int = 0,
     val sheepIn: Int = 0,
     val sheepOut: Int = 0,
-    val intruderActive: Boolean = false
+    val intruderActive: Boolean = false,
+    val recordingActive: Boolean = false,
+    val recordingElapsedSec: Double = 0.0,
+    val gateInDirection: String = "left_to_right"
 )
 
 data class OnDemandCountResult(
@@ -48,6 +62,10 @@ data class ServerStatus(
     val lastInferenceMs: Double = 0.0,
     val aiFramesProcessed: Int = 0,
     val aiFramesSkipped: Int = 0,
+    val recordingActive: Boolean = false,
+    val recordingElapsedSec: Double = 0.0,
+    val gateInDirection: String = "left_to_right",
+    val activeGateJob: GateJobStatus? = null,
     val cameras: List<CameraInfo> = emptyList()
 )
 

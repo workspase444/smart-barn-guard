@@ -146,6 +146,82 @@ def test_api_health_and_roles():
             _ = manager
 
 
+def test_hysteresis_net_entry_no_duplicates():
+    cfg = AppConfig(
+        armed=False,
+        gate_line=GateLine(
+            enabled=True,
+            start=Point(x=0.5, y=0.1),
+            end=Point(x=0.5, y=0.9),
+            in_direction="left_to_right",
+        ),
+    )
+    tracker = SceneTracker()
+
+    # 1) Sheep clearly outside (x=0.40), then enters inside (x=0.60) -> +1 IN
+    r1 = tracker.update([Detection(18, "sheep", 0.9, (220, 200, 290, 280), 0.40, 0.50, 0.40, 0.58)], cfg)
+    r2 = tracker.update([Detection(18, "sheep", 0.9, (340, 200, 410, 280), 0.60, 0.50, 0.60, 0.58)], cfg)
+    assert (r1.new_sheep_in, r2.new_sheep_in, r2.new_sheep_out) == (0, 1, 0)
+
+    # 2) Sheep hesitates/jitters right on the line (x=0.51 -> 0.49 -> 0.51) inside ±0.025 deadband -> 0 false counts!
+    rj1 = tracker.update([Detection(18, "sheep", 0.9, (295, 200, 365, 280), 0.51, 0.50, 0.51, 0.58)], cfg)
+    rj2 = tracker.update([Detection(18, "sheep", 0.9, (280, 200, 350, 280), 0.49, 0.50, 0.49, 0.58)], cfg)
+    rj3 = tracker.update([Detection(18, "sheep", 0.9, (295, 200, 365, 280), 0.51, 0.50, 0.51, 0.58)], cfg)
+    assert (rj1.new_sheep_in + rj2.new_sheep_in + rj3.new_sheep_in) == 0
+    assert (rj1.new_sheep_out + rj2.new_sheep_out + rj3.new_sheep_out) == 0
+
+    # 3) Sheep turns around and actually exits past deadband (x=0.40) -> +1 OUT, then enters again (x=0.60) -> +1 IN
+    r_out = tracker.update([Detection(18, "sheep", 0.9, (220, 200, 290, 280), 0.40, 0.50, 0.40, 0.58)], cfg)
+    r_reenter = tracker.update([Detection(18, "sheep", 0.9, (340, 200, 410, 280), 0.60, 0.50, 0.60, 0.58)], cfg)
+    total_in = r2.new_sheep_in + r_out.new_sheep_in + r_reenter.new_sheep_in
+    total_out = r2.new_sheep_out + r_out.new_sheep_out + r_reenter.new_sheep_out
+    assert (total_in, total_out, max(0, total_in - total_out)) == (2, 1, 1)
+
+
+def test_gate_video_upload_and_direction_flip():
+    from fastapi.testclient import TestClient
+    import cv2
+    import app.config as app_cfg_mod
+    from app.main import app
+
+    orig_cfg_path = app_cfg_mod.CONFIG_PATH
+    with tempfile.TemporaryDirectory() as tmp:
+        app_cfg_mod.CONFIG_PATH = Path(tmp) / "test_config.json"
+        vid_path = Path(tmp) / "gate_sample.mp4"
+        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+        vw = cv2.VideoWriter(str(vid_path), fourcc, 10.0, (320, 240))
+        for i in range(12):
+            frame = np.zeros((240, 320, 3), dtype=np.uint8)
+            cv2.rectangle(frame, (20 + i * 15, 90), (70 + i * 15, 160), (200, 200, 200), -1)
+            vw.write(frame)
+        vw.release()
+        try:
+            with TestClient(app) as client:
+                r_flip = client.post("/api/cameras/cam_1/mode", json={"gate_in_direction": "right_to_left"})
+                assert r_flip.status_code == 200
+                assert r_flip.json()["camera"]["gate_in_direction"] == "right_to_left"
+
+                with vid_path.open("rb") as fh:
+                    r_job = client.post(
+                        "/api/gate/count-video?camera_id=cam_1",
+                        files={"file": ("gate_sample.mp4", fh.read(), "video/mp4")},
+                    )
+                assert r_job.status_code == 200
+                job_id = r_job.json()["job_id"]
+
+                for _ in range(30):
+                    jr = client.get(f"/api/gate/jobs/{job_id}")
+                    assert jr.status_code == 200
+                    if jr.json()["status"] in ("done", "error"):
+                        break
+                    time.sleep(0.1)
+                final = client.get(f"/api/gate/jobs/{job_id}").json()
+                assert final["status"] == "done"
+                assert final["progress"] == 100
+        finally:
+            app_cfg_mod.CONFIG_PATH = orig_cfg_path
+
+
 def test_config_persistence_env_and_url():
     import json
     import app.config as app_cfg_mod
@@ -171,8 +247,10 @@ def test_config_persistence_env_and_url():
 if __name__ == "__main__":
     test_motion_gate()
     test_tracker_counting_and_intruder()
+    test_hysteresis_net_entry_no_duplicates()
     test_database_roundtrip()
     test_onnx_model_if_present()
     test_api_health_and_roles()
+    test_gate_video_upload_and_direction_flip()
     test_config_persistence_env_and_url()
     print("ALL TESTS PASSED")

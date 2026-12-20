@@ -73,6 +73,7 @@ class ModeUpdate(BaseModel):
     point_mode: Optional[bool] = None
     roi_y_min: Optional[float] = None
     role: Optional[str] = None
+    gate_in_direction: Optional[str] = None
 
 
 class CreateCameraRequest(BaseModel):
@@ -278,6 +279,10 @@ def set_camera_mode(cam_id: str, payload: ModeUpdate):
         cu["roi_y_min"] = max(0.0, min(0.8, payload.roi_y_min))
     if payload.role is not None:
         cu["role"] = payload.role
+    if payload.gate_in_direction in ("left_to_right", "right_to_left"):
+        cu["gate_line"] = w.cam_cfg.gate_line.model_copy(
+            update={"enabled": True, "in_direction": payload.gate_in_direction}
+        )
     if cu:
         manager.update_camera(cam_id, w.cam_cfg.model_copy(update=cu))
     return {"ok": True, "camera": w.get_status()}
@@ -391,6 +396,49 @@ def reset_camera_counts(cam_id: str):
         raise HTTPException(status_code=404, detail="Camera not found")
     w.reset_counts()
     return {"ok": True}
+
+
+@app.post("/api/cameras/{cam_id}/record/start")
+def start_camera_recording(cam_id: str):
+    w = manager.get_worker(cam_id)
+    if w is None:
+        raise HTTPException(status_code=404, detail="Camera not found")
+    res = w.start_recording()
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=res.get("error", "تعذر بدء التسجيل"))
+    return res
+
+
+@app.post("/api/cameras/{cam_id}/record/stop")
+def stop_camera_recording(cam_id: str):
+    w = manager.get_worker(cam_id)
+    if w is None:
+        raise HTTPException(status_code=404, detail="Camera not found")
+    rec_path = w.stop_recording()
+    if rec_path is None:
+        raise HTTPException(status_code=400, detail="لم يتم التقاط إطارات كافية أثناء التسجيل")
+    job = manager.start_gate_video_job(rec_path, cam_id=w.cam_cfg.id, delete_after=True)
+    return {"ok": True, **job}
+
+
+@app.post("/api/gate/count-video")
+def upload_and_count_gate_video(file: UploadFile = File(...), camera_id: Optional[str] = None):
+    videos_dir = DATA_DIR / "videos"
+    videos_dir.mkdir(parents=True, exist_ok=True)
+    suffix = Path(file.filename or "gate_entry.mp4").suffix or ".mp4"
+    dest = videos_dir / f"gate_upload_{int(time.time() * 1000) % 1000000}{suffix}"
+    with dest.open("wb") as f:
+        shutil.copyfileobj(file.file, f)
+    job = manager.start_gate_video_job(dest, cam_id=camera_id, delete_after=True)
+    return {"ok": True, **job}
+
+
+@app.get("/api/gate/jobs/{job_id}")
+def get_gate_job_status(job_id: str):
+    job = manager.get_gate_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Gate job not found")
+    return {"ok": True, **job}
 
 
 @app.get("/api/cameras/presets")

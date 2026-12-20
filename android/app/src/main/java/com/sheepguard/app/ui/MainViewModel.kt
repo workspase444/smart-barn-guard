@@ -19,6 +19,7 @@ import androidx.lifecycle.viewModelScope
 import com.sheepguard.app.data.CameraPreset
 import com.sheepguard.app.data.CameraTestResult
 import com.sheepguard.app.data.ConnectionMode
+import com.sheepguard.app.data.GateJobStatus
 import com.sheepguard.app.data.GuardEvent
 import com.sheepguard.app.data.NormPoint
 import com.sheepguard.app.data.OnDemandCountResult
@@ -105,10 +106,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _lastSyncTimeText = MutableStateFlow("")
     val lastSyncTimeText: StateFlow<String> = _lastSyncTimeText.asStateFlow()
 
+    private val _gateRecordingActive = MutableStateFlow(false)
+    val gateRecordingActive: StateFlow<Boolean> = _gateRecordingActive.asStateFlow()
+
+    private val _gateRecordingSeconds = MutableStateFlow(0)
+    val gateRecordingSeconds: StateFlow<Int> = _gateRecordingSeconds.asStateFlow()
+
+    private val _activeGateJob = MutableStateFlow<GateJobStatus?>(null)
+    val activeGateJob: StateFlow<GateJobStatus?> = _activeGateJob.asStateFlow()
+
     private var webSocket: WebSocket? = null
     private var streamJob: Job? = null
     private var reconnectJob: Job? = null
     private var autoRefreshJob: Job? = null
+    private var recTimerJob: Job? = null
+    private var gateJobPoll: Job? = null
 
     init {
         createNotificationChannel()
@@ -495,6 +507,137 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         cacheCamerasIfConfigured(base, st)
                     }
                     _toastMessage.value = "تم تحديث دور الكاميرا"
+                }
+            } catch (e: Exception) {
+                _toastMessage.value = "خطأ: ${e.message}"
+            }
+        }
+    }
+
+    fun startGateRecording(camId: String? = null) {
+        val base = activeBaseUrl()
+        if (base.isBlank()) return
+        val targetCam = camId ?: _status.value.cameras.firstOrNull { it.videoSource.isNotBlank() }?.id ?: "cam_1"
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val (ok, err) = client.startCameraRecording(base, targetCam)
+                if (ok) {
+                    _gateRecordingActive.value = true
+                    _gateRecordingSeconds.value = 0
+                    recTimerJob?.cancel()
+                    recTimerJob = viewModelScope.launch {
+                        while (isActive && _gateRecordingActive.value) {
+                            delay(1000)
+                            _gateRecordingSeconds.value += 1
+                        }
+                    }
+                    _toastMessage.value = "بدأ تسجيل دخول الغنم — اضغط انتهاء عند اكتمال الدخول"
+                } else {
+                    _toastMessage.value = err ?: "تعذر بدء التسجيل"
+                }
+            } catch (e: Exception) {
+                _toastMessage.value = "خطأ أثناء بدء التسجيل: ${e.message}"
+            }
+        }
+    }
+
+    fun stopGateRecordingAndCount(camId: String? = null) {
+        val base = activeBaseUrl()
+        if (base.isBlank()) return
+        val targetCam = camId ?: _status.value.cameras.firstOrNull { it.recordingActive }?.id
+            ?: _status.value.cameras.firstOrNull { it.videoSource.isNotBlank() }?.id
+            ?: "cam_1"
+        _gateRecordingActive.value = false
+        recTimerJob?.cancel()
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val job = client.stopCameraRecording(base, targetCam)
+                if (job == null || job.jobId.isBlank()) {
+                    _toastMessage.value = "تعذّر إنهاء التسجيل أو الفيديو قصير جداً"
+                    return@launch
+                }
+                _activeGateJob.value = job
+                pollGateJob(job.jobId)
+            } catch (e: Exception) {
+                _toastMessage.value = "خطأ: ${e.message}"
+            }
+        }
+    }
+
+    fun uploadGateVideoUri(uri: Uri, camId: String? = null) {
+        val base = activeBaseUrl()
+        if (base.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                _activeGateJob.value = GateJobStatus(
+                    jobId = "uploading",
+                    status = "running",
+                    progress = 5,
+                    message = "جاري رفع الفيديو لعدّ الداخلين..."
+                )
+                val pair = readUriBytesAndName(uri)
+                if (pair == null) {
+                    _activeGateJob.value = null
+                    _toastMessage.value = "تعذّر قراءة ملف الفيديو"
+                    return@launch
+                }
+                val job = client.uploadGateVideo(base, pair.first, pair.second, camId)
+                if (job == null || job.jobId.isBlank()) {
+                    _activeGateJob.value = null
+                    _toastMessage.value = "فشل إرسال الفيديو للعدّ"
+                    return@launch
+                }
+                _activeGateJob.value = job
+                pollGateJob(job.jobId)
+            } catch (e: Exception) {
+                _activeGateJob.value = null
+                _toastMessage.value = "خطأ أثناء رفع الفيديو: ${e.message}"
+            }
+        }
+    }
+
+    private fun pollGateJob(jobId: String) {
+        val base = activeBaseUrl()
+        gateJobPoll?.cancel()
+        gateJobPoll = viewModelScope.launch(Dispatchers.IO) {
+            while (isActive) {
+                val cur = try {
+                    client.fetchGateJobStatus(base, jobId)
+                } catch (_: Exception) {
+                    null
+                }
+                if (cur != null) {
+                    _activeGateJob.value = cur
+                    if (cur.status == "done" || cur.status == "error") {
+                        client.fetchStatus(base)?.let {
+                            _status.value = it
+                            markSyncedNow()
+                        }
+                        refreshEvents()
+                        _toastMessage.value = cur.message
+                        break
+                    }
+                }
+                delay(900)
+            }
+        }
+    }
+
+    fun flipGateDirection(camId: String, currentDirection: String) {
+        val base = activeBaseUrl()
+        val next = if (currentDirection == "right_to_left") "left_to_right" else "right_to_left"
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                if (client.updateCameraMode(base, camId, gateInDirection = next)) {
+                    client.fetchStatus(base)?.let {
+                        _status.value = it
+                        cacheCamerasIfConfigured(base, it)
+                    }
+                    _toastMessage.value = if (next == "left_to_right") {
+                        "اتجاه الدخول الآن: من اليسار لليمين (أو من الأعلى للأسفل)"
+                    } else {
+                        "اتجاه الدخول الآن: من اليمين لليسار (أو من الأسفل للأعلى)"
+                    }
                 }
             } catch (e: Exception) {
                 _toastMessage.value = "خطأ: ${e.message}"

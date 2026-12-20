@@ -23,6 +23,9 @@ class TrackedObject:
     confidence: float
     prev_cx_norm: Optional[float] = None
     prev_cy_norm: Optional[float] = None
+    vx_norm: float = 0.0
+    vy_norm: float = 0.0
+    confirmed_side: Optional[int] = None
     last_seen: float = field(default_factory=time.time)
     missed_frames: int = 0
     intrusion_frames: int = 0
@@ -120,15 +123,60 @@ def _segments_cross(
     return None
 
 
+def _gate_side(
+    p: Tuple[float, float],
+    a: Tuple[float, float],
+    b: Tuple[float, float],
+    deadband: float = 0.025,
+) -> Optional[int]:
+    """
+    Returns -1 (before/left/top) or +1 (after/right/bottom) when point p is
+    clearly outside the hysteresis deadband strip around finite segment a->b.
+    Returns None inside the deadband or outside segment span so hesitating
+    sheep never trigger jitter double-counts.
+    """
+    ax, ay = a
+    bx, by = b
+    dx, dy = bx - ax, by - ay
+    seg_len_sq = dx * dx + dy * dy
+    if seg_len_sq < 1e-9:
+        return None
+    seg_len = math.sqrt(seg_len_sq)
+
+    is_vertical = abs(dy) >= abs(dx)
+    if is_vertical:
+        if ay > by:
+            ax, ay, bx, by = bx, by, ax, ay
+            dx, dy = -dx, -dy
+    else:
+        if ax > bx:
+            ax, ay, bx, by = bx, by, ax, ay
+            dx, dy = -dx, -dy
+
+    proj = ((p[0] - ax) * dx + (p[1] - ay) * dy) / seg_len_sq
+    if proj < -0.12 or proj > 1.12:
+        return None
+
+    signed_dist = (dx * (p[1] - ay) - dy * (p[0] - ax)) / seg_len
+    if abs(signed_dist) < deadband:
+        return None
+
+    if is_vertical:
+        # Left (signed_dist > 0) -> -1, Right (signed_dist < 0) -> +1
+        return -1 if signed_dist > 0 else 1
+    # Top (signed_dist < 0) -> -1, Bottom (signed_dist > 0) -> +1
+    return -1 if signed_dist < 0 else 1
+
+
 class SceneTracker:
     """
-    Lightweight IoU+centroid tracker with:
+    Lightweight IoU+velocity+centroid tracker with:
     - Smoothed live sheep count
-    - Gate line crossing (IN / OUT)
+    - Hysteresis gate line crossing (IN / OUT with anti-jitter deadband)
     - Intruder zone verification & alert cooldown
     """
 
-    def __init__(self, max_missed: int = 8) -> None:
+    def __init__(self, max_missed: int = 12) -> None:
         self.max_missed = max_missed
         self._next_id = 1
         self._tracks: Dict[int, TrackedObject] = {}
@@ -145,17 +193,22 @@ class SceneTracker:
         matched_trk = set()
 
         track_ids = list(self._tracks.keys())
-        # Greedy matching by IoU (with centroid fallback for low-FPS movement)
+        # Greedy matching by IoU + velocity-predicted centroid proximity
         pairs: List[Tuple[float, int, int]] = []
         for tid in track_ids:
             trk = self._tracks[tid]
+            lookahead = min(3, trk.missed_frames + 1)
+            pred_cx = trk.cx_norm + trk.vx_norm * lookahead
+            pred_cy = trk.cy_norm + trk.vy_norm * lookahead
             for di, det in enumerate(detections):
                 if det.class_id != trk.class_id:
                     continue
                 iou_val = _iou(trk.bbox, det.bbox)
-                dist = math.hypot(det.cx_norm - trk.cx_norm, det.cy_norm - trk.cy_norm)
-                if iou_val >= 0.12 or dist <= 0.25:
-                    score = iou_val + max(0.0, 0.25 - dist)
+                raw_dist = math.hypot(det.cx_norm - trk.cx_norm, det.cy_norm - trk.cy_norm)
+                pred_dist = math.hypot(det.cx_norm - pred_cx, det.cy_norm - pred_cy)
+                dist = min(raw_dist, pred_dist)
+                if iou_val >= 0.10 or dist <= 0.30:
+                    score = iou_val + max(0.0, 0.30 - dist)
                     pairs.append((score, tid, di))
 
         pairs.sort(key=lambda x: x[0], reverse=True)
@@ -168,6 +221,11 @@ class SceneTracker:
             trk = self._tracks[tid]
             trk.prev_cx_norm = trk.cx_norm
             trk.prev_cy_norm = trk.cy_norm
+            step_frames = max(1, trk.missed_frames + 1)
+            inst_vx = (det.cx_norm - trk.cx_norm) / step_frames
+            inst_vy = (det.cy_norm - trk.cy_norm) / step_frames
+            trk.vx_norm = 0.65 * inst_vx + 0.35 * trk.vx_norm
+            trk.vy_norm = 0.65 * inst_vy + 0.35 * trk.vy_norm
             trk.bbox = det.bbox
             trk.cx_norm = det.cx_norm
             trk.cy_norm = det.cy_norm
@@ -214,7 +272,7 @@ class SceneTracker:
         sorted_hist = sorted(self._sheep_count_history)
         live_sheep_smoothed = sorted_hist[len(sorted_hist) // 2]
 
-        # 2. Line-crossing counting for sheep
+        # 2. Hysteresis gate-line crossing for sheep (handles IN <-> OUT cleanly without jitter double-counts)
         new_in = 0
         new_out = 0
         if cfg.gate_line.enabled:
@@ -223,16 +281,25 @@ class SceneTracker:
             for trk in active_tracks:
                 if trk.label != "sheep":
                     continue
-                if trk.prev_cx_norm is None or trk.prev_cy_norm is None:
-                    continue
-                if (now - trk.last_crossed_at) < 1.5:
-                    continue
-                direction = _segments_cross(
-                    (trk.prev_cx_norm, trk.prev_cy_norm),
-                    (trk.cx_norm, trk.cy_norm),
-                    a,
-                    b,
-                )
+                side = _gate_side((trk.cx_norm, trk.cy_norm), a, b, deadband=0.025)
+                direction: Optional[int] = None
+                if side is not None:
+                    if trk.confirmed_side is None:
+                        # Initialize side from previous position if already crossed in first 2 frames
+                        if trk.prev_cx_norm is not None and trk.prev_cy_norm is not None:
+                            prev_cross = _segments_cross(
+                                (trk.prev_cx_norm, trk.prev_cy_norm),
+                                (trk.cx_norm, trk.cy_norm),
+                                a,
+                                b,
+                            )
+                            if prev_cross is not None:
+                                direction = prev_cross
+                        trk.confirmed_side = side
+                    elif trk.confirmed_side != side:
+                        direction = 1 if (trk.confirmed_side == -1 and side == 1) else -1
+                        trk.confirmed_side = side
+
                 if direction is not None:
                     trk.last_crossed_at = now
                     is_in = (
