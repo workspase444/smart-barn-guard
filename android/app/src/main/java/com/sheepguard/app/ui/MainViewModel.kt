@@ -61,7 +61,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val selectedCamId: StateFlow<String> = _selectedCamId.asStateFlow()
 
     private val _mode = MutableStateFlow(
-        if (prefs.getString("mode", "LOCAL") == "REMOTE") ConnectionMode.REMOTE else ConnectionMode.LOCAL
+        if (prefs.getString("mode", "REMOTE") == "LOCAL") ConnectionMode.LOCAL else ConnectionMode.REMOTE
     )
     val mode: StateFlow<ConnectionMode> = _mode.asStateFlow()
 
