@@ -1,0 +1,418 @@
+package com.sheepguard.app.ui
+
+import android.Manifest
+import android.app.Application
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.content.Context
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.media.RingtoneManager
+import android.os.Build
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.sheepguard.app.data.CameraPreset
+import com.sheepguard.app.data.CameraTestResult
+import com.sheepguard.app.data.ConnectionMode
+import com.sheepguard.app.data.GuardEvent
+import com.sheepguard.app.data.ServerStatus
+import com.sheepguard.app.network.ServerClient
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import okhttp3.WebSocket
+
+class MainViewModel(application: Application) : AndroidViewModel(application) {
+    private val prefs = application.getSharedPreferences("sheep_guard_prefs", Context.MODE_PRIVATE)
+    private val client = ServerClient()
+
+    private val defaultLocalUrl = if (
+        Build.FINGERPRINT.contains("generic", ignoreCase = true) ||
+        Build.MODEL.contains("Emulator", ignoreCase = true) ||
+        Build.MODEL.contains("Android SDK", ignoreCase = true) ||
+        Build.HARDWARE.contains("ranchu", ignoreCase = true) ||
+        Build.HARDWARE.contains("goldfish", ignoreCase = true)
+    ) {
+        "http://10.0.2.2:8000"
+    } else {
+        "http://192.168.8.103:8000"
+    }
+
+    private val _localUrl = MutableStateFlow(prefs.getString("local_url", defaultLocalUrl) ?: defaultLocalUrl)
+    val localUrl: StateFlow<String> = _localUrl.asStateFlow()
+
+    private val _remoteUrl = MutableStateFlow(
+        prefs.getString("remote_url", DEFAULT_RENDER_URL) ?: DEFAULT_RENDER_URL
+    )
+    val remoteUrl: StateFlow<String> = _remoteUrl.asStateFlow()
+
+    private val _countingOnDemand = MutableStateFlow(false)
+    val countingOnDemand: StateFlow<Boolean> = _countingOnDemand.asStateFlow()
+
+    private val _selectedCamId = MutableStateFlow("cam_1")
+    val selectedCamId: StateFlow<String> = _selectedCamId.asStateFlow()
+
+    private val _mode = MutableStateFlow(
+        if (prefs.getString("mode", "LOCAL") == "REMOTE") ConnectionMode.REMOTE else ConnectionMode.LOCAL
+    )
+    val mode: StateFlow<ConnectionMode> = _mode.asStateFlow()
+
+    private val _connected = MutableStateFlow(false)
+    val connected: StateFlow<Boolean> = _connected.asStateFlow()
+
+    private val _status = MutableStateFlow(ServerStatus())
+    val status: StateFlow<ServerStatus> = _status.asStateFlow()
+
+    private val _events = MutableStateFlow<List<GuardEvent>>(emptyList())
+    val events: StateFlow<List<GuardEvent>> = _events.asStateFlow()
+
+    private val _cameraPresets = MutableStateFlow<List<CameraPreset>>(emptyList())
+    val cameraPresets: StateFlow<List<CameraPreset>> = _cameraPresets.asStateFlow()
+
+    private val _cameraTestResult = MutableStateFlow<CameraTestResult?>(null)
+    val cameraTestResult: StateFlow<CameraTestResult?> = _cameraTestResult.asStateFlow()
+
+    private val _testingCamera = MutableStateFlow(false)
+    val testingCamera: StateFlow<Boolean> = _testingCamera.asStateFlow()
+
+    private val _liveFrame = MutableStateFlow<Bitmap?>(null)
+    val liveFrame: StateFlow<Bitmap?> = _liveFrame.asStateFlow()
+
+    private val _streamError = MutableStateFlow<String?>(null)
+    val streamError: StateFlow<String?> = _streamError.asStateFlow()
+
+    private val _toastMessage = MutableStateFlow<String?>(null)
+    val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
+
+    private var webSocket: WebSocket? = null
+    private var streamJob: Job? = null
+    private var reconnectJob: Job? = null
+
+    init {
+        createNotificationChannel()
+        reconnect()
+    }
+
+    fun activeBaseUrl(): String {
+        val chosen = if (_mode.value == ConnectionMode.REMOTE) _remoteUrl.value else _localUrl.value
+        return chosen.ifBlank { _localUrl.value }
+    }
+
+    fun saveConnection(local: String, remote: String, newMode: ConnectionMode) {
+        _localUrl.value = local.trim()
+        _remoteUrl.value = remote.trim()
+        _mode.value = newMode
+        prefs.edit()
+            .putString("local_url", _localUrl.value)
+            .putString("remote_url", _remoteUrl.value)
+            .putString("mode", newMode.name)
+            .apply()
+        reconnect()
+    }
+
+    fun switchMode(newMode: ConnectionMode) {
+        if (newMode == ConnectionMode.REMOTE && _remoteUrl.value.isBlank()) {
+            _toastMessage.value = "أدخل رابط الإنترنت (VPS / Tunnel) أولاً من تبويب الكاميرات والإعدادات"
+            return
+        }
+        _mode.value = newMode
+        prefs.edit().putString("mode", newMode.name).apply()
+        reconnect()
+    }
+
+    fun reconnect() {
+        reconnectJob?.cancel()
+        webSocket?.close(1000, "reconnecting")
+        webSocket = null
+        _connected.value = false
+        val base = activeBaseUrl()
+        if (base.isBlank()) return
+
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                client.fetchStatus(base)?.let { _status.value = it }
+                _events.value = client.fetchEvents(base)
+                _cameraPresets.value = client.fetchCameraPresets(base)
+            } catch (_: Exception) {
+            }
+
+            webSocket = client.connectWebSocket(
+                baseUrl = base,
+                onStatus = { s -> _status.value = s },
+                onThiefAlert = { msg, _ ->
+                    showThiefNotification(msg)
+                    refreshEvents()
+                },
+                onConnectionChanged = { ok ->
+                    _connected.value = ok
+                    if (!ok) {
+                        scheduleReconnect()
+                    }
+                }
+            )
+        }
+    }
+
+    private fun scheduleReconnect() {
+        if (reconnectJob?.isActive == true) return
+        reconnectJob = viewModelScope.launch(Dispatchers.IO) {
+            delay(3000)
+            if (!_connected.value) {
+                reconnect()
+            }
+        }
+    }
+
+    fun toggleArmed() {
+        val target = !_status.value.armed
+        val base = activeBaseUrl()
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                if (client.setArmed(base, target)) {
+                    _status.value = _status.value.copy(armed = target)
+                    refreshEvents()
+                }
+            } catch (e: Exception) {
+                _toastMessage.value = "فشل الاتصال بالسيرفر: ${e.message}"
+            }
+        }
+    }
+
+    fun setCountingMode(
+        detectorBackend: String? = null,
+        denseFlockMode: Boolean? = null,
+        pointMode: Boolean? = null
+    ) {
+        val base = activeBaseUrl()
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                client.updateMode(base, detectorBackend, denseFlockMode, pointMode)?.let {
+                    _status.value = it
+                }
+            } catch (e: Exception) {
+                _toastMessage.value = "تعذّر تحديث الوضع: ${e.message}"
+            }
+        }
+    }
+
+    fun resetCounts() {
+        val base = activeBaseUrl()
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                if (client.resetCounts(base)) {
+                    _toastMessage.value = "تم تصفير عدّاد البوابة"
+                }
+            } catch (e: Exception) {
+                _toastMessage.value = "خطأ: ${e.message}"
+            }
+        }
+    }
+
+    fun testAndConnectCamera(
+        brand: String,
+        ip: String,
+        port: Int,
+        username: String,
+        password: String,
+        channel: Int,
+        quality: String,
+        applyImmediately: Boolean,
+        role: String = "both",
+        cameraName: String = "",
+        createNew: Boolean = false
+    ) {
+        val base = activeBaseUrl()
+        _testingCamera.value = true
+        _cameraTestResult.value = null
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val res = client.buildAndTestCamera(
+                    base, brand, ip, port, username, password, channel, quality,
+                    applyImmediately, role, cameraName, createNew
+                )
+                _cameraTestResult.value = res
+                if (res.ok && applyImmediately) {
+                    client.fetchStatus(base)?.let { _status.value = it }
+                    _toastMessage.value = "تم ربط الكاميرا وتشغيل المراقبة"
+                }
+            } catch (e: Exception) {
+                _cameraTestResult.value = CameraTestResult(false, "", "خطأ في الاتصال بالسيرفر: ${e.message}")
+            } finally {
+                _testingCamera.value = false
+            }
+        }
+    }
+
+    fun triggerOnDemandCount(camId: String? = null, useSahi: Boolean = true) {
+        val base = activeBaseUrl()
+        if (base.isBlank()) return
+        _countingOnDemand.value = true
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val res = client.triggerOnDemandCount(base, camId, useSahi)
+                _toastMessage.value = if (res.ok) {
+                    client.fetchStatus(base)?.let { _status.value = it }
+                    refreshEvents()
+                    "تم عدّ ${res.count} رأس (${res.inferenceMs.toInt()} ms)"
+                } else {
+                    "تعذّر العدّ: ${res.message}"
+                }
+            } catch (e: Exception) {
+                _toastMessage.value = "خطأ أثناء عدّ الأغنام: ${e.message}"
+            } finally {
+                _countingOnDemand.value = false
+            }
+        }
+    }
+
+    fun setCameraRole(camId: String, role: String) {
+        val base = activeBaseUrl()
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                if (client.updateCameraRole(base, camId, role)) {
+                    client.fetchStatus(base)?.let { _status.value = it }
+                    _toastMessage.value = "تم تحديث دور الكاميرا"
+                }
+            } catch (e: Exception) {
+                _toastMessage.value = "خطأ: ${e.message}"
+            }
+        }
+    }
+
+    fun deleteCamera(camId: String) {
+        val base = activeBaseUrl()
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                if (client.deleteCamera(base, camId)) {
+                    client.fetchStatus(base)?.let { _status.value = it }
+                    _toastMessage.value = "تم حذف الكاميرا"
+                }
+            } catch (e: Exception) {
+                _toastMessage.value = "تعذّر الحذف: ${e.message}"
+            }
+        }
+    }
+
+    fun selectCamera(camId: String) {
+        _selectedCamId.value = camId
+        if (streamJob?.isActive == true) {
+            stopLiveStream()
+            startLiveStream()
+        }
+    }
+
+    fun updateServerSource(source: String, ntfyUrl: String) {
+        val base = activeBaseUrl()
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val ok = client.updateVideoSource(base, source, ntfyUrl)
+                _toastMessage.value = if (ok) "تم تحديث مصدر الكاميرا" else "فشل تحديث الإعدادات"
+            } catch (e: Exception) {
+                _toastMessage.value = "خطأ: ${e.message}"
+            }
+        }
+    }
+
+    fun refreshEvents() {
+        val base = activeBaseUrl()
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                _events.value = client.fetchEvents(base)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    suspend fun loadSnapshot(filename: String): Bitmap? {
+        return kotlinx.coroutines.withContext(Dispatchers.IO) {
+            try {
+                client.fetchSnapshot(activeBaseUrl(), filename)
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+
+    fun startLiveStream() {
+        if (streamJob?.isActive == true) return
+        val base = activeBaseUrl()
+        val camId = _selectedCamId.value
+        _streamError.value = null
+        streamJob = viewModelScope.launch(Dispatchers.IO) {
+            client.streamMjpeg(
+                baseUrl = base,
+                camId = camId,
+                isActive = { isActive },
+                onFrame = { bmp -> _liveFrame.value = bmp },
+                onError = { err -> _streamError.value = err }
+            )
+        }
+    }
+
+    fun stopLiveStream() {
+        streamJob?.cancel()
+        streamJob = null
+        _liveFrame.value = null
+    }
+
+    fun clearToast() {
+        _toastMessage.value = null
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val sound = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "إنذارات كشف السارق",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "تنبيهات فورية عند اكتشاف شخص داخل الحظيرة"
+                enableVibration(true)
+                setSound(sound, null)
+            }
+            val nm = getApplication<Application>().getSystemService(NotificationManager::class.java)
+            nm.createNotificationChannel(channel)
+        }
+    }
+
+    private fun showThiefNotification(message: String) {
+        val ctx = getApplication<Application>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                ctx,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) return
+        }
+        val notif = NotificationCompat.Builder(ctx, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_dialog_alert)
+            .setContentTitle("تنبيه أمني - حظيرة الغنم!")
+            .setContentText(message)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .build()
+        NotificationManagerCompat.from(ctx).notify(System.currentTimeMillis().toInt(), notif)
+    }
+
+    override fun onCleared() {
+        stopLiveStream()
+        reconnectJob?.cancel()
+        webSocket?.close(1000, "cleared")
+        super.onCleared()
+    }
+
+    companion object {
+        private const val CHANNEL_ID = "sheep_guard_alerts"
+        const val DEFAULT_RENDER_URL = "https://smart-barn-guard.onrender.com"
+    }
+}

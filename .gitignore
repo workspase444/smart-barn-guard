@@ -1,0 +1,30 @@
+__pycache__/
+*.py[cod]
+*.log
+.DS_Store
+
+# Virtual environments & caches
+server/.venv/
+.pytest_cache/
+
+# Heavy PyTorch weights (used on Modal GPU, excluded from Render CPU Free Tier)
+server/models/*.pt
+
+# Local runtime DB / generated test data
+server/data/*.db*
+server/data/config.json
+server/data/snapshots/
+server/data/videos/
+
+# Node & Android build outputs
+web/node_modules/
+mobile-rn/node_modules/
+mobile-rn/.expo/
+mobile-rn/android/.gradle/
+mobile-rn/android/app/build/
+mobile-rn/android/build/
+android/.gradle/
+android/app/build/
+android/build/
+*.apk
+*.aab

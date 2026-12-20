@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>مراقب الغنم والحظيرة — لوحة التحكم المحلية</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --border: #334155;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --green: #22c55e;
+      --red: #ef4444;
+      --amber: #f59e0b;
+      --blue: #38bdf8;
+    }
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    body { margin: 0; background: var(--bg); color: var(--text); padding: 16px; }
+    .container { max-width: 1120px; margin: 0 auto; display: grid; gap: 16px; }
+    header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; background: var(--card); padding: 14px 18px; border-radius: 12px; border: 1px solid var(--border); }
+    h1 { margin: 0; font-size: 1.25rem; }
+    .badge { padding: 4px 10px; border-radius: 999px; font-size: 0.85rem; font-weight: 600; }
+    .badge.ok { background: rgba(34,197,94,.2); color: var(--green); }
+    .badge.warn { background: rgba(245,158,11,.2); color: var(--amber); }
+    .badge.danger { background: rgba(239,68,68,.25); color: #fca5a5; }
+    .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; }
+    .stat-card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px; }
+    .stat-label { color: var(--muted); font-size: 0.85rem; }
+    .stat-val { font-size: 1.75rem; font-weight: 700; margin-top: 6px; }
+    .grid-2 { display: grid; grid-template-columns: 1.4fr 1fr; gap: 16px; }
+    @media (max-width: 860px) { .grid-2 { grid-template-columns: 1fr; } }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
+    .card h2 { margin: 0 0 12px; font-size: 1.05rem; }
+    .video-wrap { background: #020617; border-radius: 10px; overflow: hidden; min-height: 260px; display: flex; align-items: center; justify-content: center; border: 1px solid var(--border); }
+    .video-wrap img { width: 100%; height: auto; display: block; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 10px; }
+    input[type="text"], input[type="number"] {
+      flex: 1; min-width: 180px; background: #0f172a; color: var(--text);
+      border: 1px solid var(--border); border-radius: 8px; padding: 9px 12px;
+    }
+    button {
+      border: none; border-radius: 8px; padding: 9px 14px; font-weight: 600; cursor: pointer;
+      background: var(--blue); color: #082f49;
+    }
+    button.danger { background: var(--red); color: white; }
+    button.green { background: var(--green); color: #052e16; }
+    button.secondary { background: #334155; color: var(--text); }
+    .events-list { display: grid; gap: 10px; max-height: 430px; overflow-y: auto; }
+    .event-item { background: #0f172a; border: 1px solid var(--border); border-radius: 10px; padding: 10px; display: grid; gap: 6px; }
+    .event-item.thief { border-color: var(--red); }
+    .event-item img { width: 100%; max-height: 180px; object-fit: cover; border-radius: 8px; }
+    .meta { font-size: 0.78rem; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <h1>نظام مراقبة الغنم وكشف السارق (محلي / خفيف الموارد)</h1>
+        <div class="meta" id="sys-meta">جاري الاتصال بالسيرفر...</div>
+      </div>
+      <div class="row" style="margin:0">
+        <span class="badge warn" id="model-badge">النموذج: جاري الفحص</span>
+        <button id="armed-btn" class="danger" onclick="toggleArmed()">وضع الحراسة: مفعّل</button>
+      </div>
+    </header>
+
+    <div class="stats">
+      <div class="stat-card">
+        <div class="stat-label">الغنم في المشهد الآن</div>
+        <div class="stat-val" id="live-sheep">0</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">إجمالي الداخلين</div>
+        <div class="stat-val" style="color:var(--green)" id="sheep-in">0</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">إجمالي الخارجين</div>
+        <div class="stat-val" style="color:var(--amber)" id="sheep-out">0</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">إطارات وفّرها كاشف الحركة</div>
+        <div class="stat-val" style="color:var(--blue)" id="skipped-frames">0</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">زمن الذكاء الاصطناعي</div>
+        <div class="stat-val" id="infer-ms">0 ms</div>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <div class="row" style="justify-content:space-between">
+          <h2 style="margin:0">البث المباشر (يعمل فقط عند المشاهدة)</h2>
+          <button class="secondary" onclick="toggleStream()" id="stream-btn">إيقاف البث</button>
+        </div>
+        <div class="video-wrap">
+          <img id="live-img" src="/api/stream" alt="لا يوجد بث نشط" />
+        </div>
+
+        <hr style="border-color:var(--border); margin:14px 0" />
+        <h2>إعداد مصدر الكاميرا أو الفيديو</h2>
+        <div class="row">
+          <input type="text" id="source-input" placeholder="مثال: 0 لكاميرا اللابتوب أو http://192.168.1.50:8080/video أو rtsp://..." />
+          <button onclick="saveSource()">تشغيل المصدر</button>
+        </div>
+        <div class="row">
+          <input type="file" id="video-file" accept="video/*" />
+          <button class="secondary" onclick="uploadVideo()">رفع فيديو للتجربة</button>
+          <button class="secondary" onclick="resetCounts()">تصفير عداد الدخول/الخروج</button>
+        </div>
+        <div class="row">
+          <input type="text" id="ntfy-input" placeholder="اختياري: رابط إشعارات ntfy.sh للإنترنت (مثل https://ntfy.sh/my_farm_123)" />
+          <button class="secondary" onclick="saveNtfy()">حفظ رابط الإنذار</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="row" style="justify-content:space-between">
+          <h2 style="margin:0">سجل الأحداث والإنذارات</h2>
+          <button class="secondary" onclick="loadEvents()">تحديث</button>
+        </div>
+        <div class="events-list" id="events-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let currentConfig = null;
+    let streamEnabled = true;
+
+    function toggleStream() {
+      const img = document.getElementById("live-img");
+      const btn = document.getElementById("stream-btn");
+      streamEnabled = !streamEnabled;
+      if (streamEnabled) {
+        img.src = "/api/stream?t=" + Date.now();
+        btn.textContent = "إيقاف البث";
+      } else {
+        img.src = "";
+        btn.textContent = "تشغيل البث";
+      }
+    }
+
+    function applyStatus(s) {
+      document.getElementById("live-sheep").textContent = s.live_sheep;
+      document.getElementById("sheep-in").textContent = s.sheep_in;
+      document.getElementById("sheep-out").textContent = s.sheep_out;
+      document.getElementById("skipped-frames").textContent = s.ai_frames_skipped;
+      document.getElementById("infer-ms").textContent = s.last_inference_ms + " ms";
+
+      const badge = document.getElementById("model-badge");
+      badge.textContent = s.model_ready ? "النموذج: جاهز (ONNX)" : "النموذج غير موجود!";
+      badge.className = "badge " + (s.model_ready ? "ok" : "danger");
+
+      const armedBtn = document.getElementById("armed-btn");
+      armedBtn.textContent = s.armed ? "وضع الحراسة: مفعّل" : "وضع الحراسة: متوقف";
+      armedBtn.className = s.armed ? "danger" : "secondary";
+
+      document.getElementById("sys-meta").textContent =
+        `الحالة: ${s.status} | حركة: ${s.motion_detected ? "نعم" : "سكون"} | إطارات AI: ${s.ai_frames_processed}`;
+    }
+
+    async function loadConfig() {
+      const res = await fetch("/api/config");
+      currentConfig = await res.json();
+      document.getElementById("source-input").value = currentConfig.video_source || "";
+      document.getElementById("ntfy-input").value = currentConfig.ntfy_topic_url || "";
+    }
+
+    async function saveSource() {
+      if (!currentConfig) await loadConfig();
+      currentConfig.video_source = document.getElementById("source-input").value.trim();
+      await fetch("/api/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(currentConfig),
+      });
+    }
+
+    async function saveNtfy() {
+      if (!currentConfig) await loadConfig();
+      currentConfig.ntfy_topic_url = document.getElementById("ntfy-input").value.trim();
+      await fetch("/api/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(currentConfig),
+      });
+      alert("تم حفظ رابط الإنذار");
+    }
+
+    async function toggleArmed() {
+      const res = await fetch("/api/status");
+      const st = await res.json();
+      await fetch("/api/armed", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ armed: !st.armed }),
+      });
+      loadEvents();
+    }
+
+    async function resetCounts() {
+      await fetch("/api/reset-counts", { method: "POST" });
+    }
+
+    async function uploadVideo() {
+      const input = document.getElementById("video-file");
+      if (!input.files.length) return alert("اختر ملف فيديو أولاً");
+      const fd = new FormData();
+      fd.append("file", input.files[0]);
+      const res = await fetch("/api/upload-video", { method: "POST", body: fd });
+      const data = await res.json();
+      if (data.ok) {
+        document.getElementById("source-input").value = data.video_source;
+        await loadConfig();
+      }
+    }
+
+    async function loadEvents() {
+      const res = await fetch("/api/events?limit=25");
+      const data = await res.json();
+      const el = document.getElementById("events-list");
+      el.innerHTML = "";
+      for (const ev of data.events) {
+        const div = document.createElement("div");
+        div.className = "event-item" + (ev.event_type === "thief_alert" ? " thief" : "");
+        const date = new Date(ev.created_at * 1000).toLocaleString("ar-EG");
+        div.innerHTML = `
+          <div><strong>${ev.message}</strong></div>
+          <div class="meta">${date} • ${ev.event_type}</div>
+          ${ev.snapshot_filename ? `<img src="/api/snapshots/${ev.snapshot_filename}" loading="lazy" />` : ""}
+        `;
+        el.appendChild(div);
+      }
+    }
+
+    function connectWs() {
+      const proto = location.protocol === "https:" ? "wss" : "ws";
+      const ws = new WebSocket(`${proto}://${location.host}/ws`);
+      ws.onmessage = (msg) => {
+        const payload = JSON.parse(msg.data);
+        if (payload.type === "status") {
+          applyStatus(payload.data);
+        } else if (payload.type === "thief_alert") {
+          loadEvents();
+        }
+      };
+      ws.onclose = () => setTimeout(connectWs, 2000);
+    }
+
+    loadConfig();
+    loadEvents();
+    connectWs();
+  </script>
+</body>
+</html>
