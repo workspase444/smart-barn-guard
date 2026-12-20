@@ -15,6 +15,7 @@ data class GateJobStatus(
     val elapsedSec: Double = 0.0,
     val bindCamera: Boolean = false,
     val snapshotFilename: String? = null,
+    val replayReady: Boolean = false,
     val message: String = ""
 )
 

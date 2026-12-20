@@ -952,6 +952,9 @@ class MultiCameraManager:
             "net_entered": 0,
             "elapsed_sec": 0.0,
             "snapshot_filename": None,
+            "replay_ready": False,
+            "replay_path": None,
+            "replay_fps": 8.0 if is_cloud_cpu_only() else 12.0,
             "message": "جاري فحص فيديو الدخول وحساب الصافي بدون Modal...",
             "error": None,
         }
@@ -966,6 +969,73 @@ class MultiCameraManager:
             daemon=True,
         ).start()
         return dict(job)
+
+    def get_gate_job_replay_path(self, job_id: str) -> Optional[Path]:
+        with self._lock:
+            j = self._gate_jobs.get(job_id)
+            if not j or not j.get("replay_path"):
+                return None
+            p = Path(str(j["replay_path"]))
+            return p if p.exists() else None
+
+    @staticmethod
+    def _annotate_gate_replay_frame(
+        frame: np.ndarray,
+        gate_line: GateLine,
+        res: Optional[AnalysisResult],
+        sheep_in: int,
+        sheep_out: int,
+    ) -> np.ndarray:
+        vis = frame.copy()
+        vh, vw = vis.shape[:2]
+        if vw > 640:
+            new_w = 640
+            new_h = max(2, int(round(vh * (640.0 / vw))) & ~1)
+            vis = cv2.resize(vis, (new_w, new_h), interpolation=cv2.INTER_AREA)
+        else:
+            new_w = vw & ~1
+            new_h = vh & ~1
+            if (new_w, new_h) != (vw, vh):
+                vis = cv2.resize(vis, (new_w, new_h), interpolation=cv2.INTER_AREA)
+        rh, rw = vis.shape[:2]
+
+        p1 = (int(gate_line.start.x * rw), int(gate_line.start.y * rh))
+        p2 = (int(gate_line.end.x * rw), int(gate_line.end.y * rh))
+        cv2.line(vis, p1, p2, (0, 225, 255), 3)
+        cv2.circle(vis, p1, 5, (0, 225, 255), -1)
+        cv2.circle(vis, p2, 5, (0, 225, 255), -1)
+        mx, my = (p1[0] + p2[0]) // 2, (p1[1] + p2[1]) // 2
+        dx, dy = p2[0] - p1[0], p2[1] - p1[1]
+        nx, ny = (1.0, 0.0) if abs(dy) >= abs(dx) else (0.0, 1.0)
+        sign = 1.0 if gate_line.in_direction == "left_to_right" else -1.0
+        tip = (int(mx + nx * sign * 26), int(my + ny * sign * 26))
+        cv2.arrowedLine(vis, (mx, my), tip, (34, 197, 94), 3, tipLength=0.4)
+
+        if res is not None:
+            sx = rw / float(max(1, vw))
+            sy = rh / float(max(1, vh))
+            is_horizontal = abs(gate_line.end.x - gate_line.start.x) >= abs(gate_line.end.y - gate_line.start.y)
+            for trk in res.tracks:
+                if trk.label != "sheep":
+                    continue
+                x1, y1, x2, y2 = trk.bbox
+                bx1, by1 = int(round(x1 * sx)), int(round(y1 * sy))
+                bx2, by2 = int(round(x2 * sx)), int(round(y2 * sy))
+                crossed = trk.has_entered or trk.last_crossed_at > 0.0
+                col = (0, 220, 255) if crossed else (60, 225, 95)
+                cv2.rectangle(vis, (bx1, by1), (bx2, by2), col, 2)
+                ay = trk.gate_y_norm if (is_horizontal and trk.gate_y_norm is not None) else trk.cy_norm
+                px = max(0, min(rw - 1, int(round(trk.cx_norm * rw))))
+                py = max(0, min(rh - 1, int(round(ay * rh))))
+                cv2.circle(vis, (px, py), 6, (15, 23, 42), -1, cv2.LINE_AA)
+                cv2.circle(vis, (px, py), 4, col, -1, cv2.LINE_AA)
+                cv2.putText(vis, f"#{trk.track_id}", (bx1, max(18, by1 - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, col, 2, cv2.LINE_AA)
+
+        net = max(0, sheep_in - sheep_out)
+        cv2.rectangle(vis, (0, 0), (rw, 34), (15, 23, 42), -1)
+        hud = f"IN: {sheep_in}  |  NET: {net}" if gate_line.one_way else f"IN: {sheep_in}  OUT: {sheep_out}  NET: {net}"
+        cv2.putText(vis, hud, (10, 23), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (255, 255, 255), 2, cv2.LINE_AA)
+        return vis
 
     def _run_gate_video_job(
         self,
@@ -1024,6 +1094,11 @@ class MultiCameraManager:
             last_frame: Optional[np.ndarray] = None
             last_res: Optional[AnalysisResult] = None
 
+            videos_dir = DATA_DIR / "videos"
+            videos_dir.mkdir(parents=True, exist_ok=True)
+            replay_path = videos_dir / f"gate_replay_{job_id}.mp4"
+            replay_writer: Optional[cv2.VideoWriter] = None
+
             with self._lock:
                 self._gate_jobs[job_id]["frames_total"] = est_samples
 
@@ -1047,6 +1122,18 @@ class MultiCameraManager:
                     sheep_in += res.new_sheep_in
                     sheep_out += res.new_sheep_out
 
+                ann_frame = self._annotate_gate_replay_frame(frame, gate_line, last_res, sheep_in, sheep_out)
+                if replay_writer is None:
+                    ah, aw = ann_frame.shape[:2]
+                    replay_writer = cv2.VideoWriter(
+                        str(replay_path),
+                        cv2.VideoWriter_fourcc(*"mp4v"),
+                        float(sample_fps),
+                        (aw, ah),
+                    )
+                if replay_writer is not None and replay_writer.isOpened():
+                    replay_writer.write(ann_frame)
+
                 net_entered = max(0, sheep_in - sheep_out)
                 prog = min(99, int((samples_done * 100) / max(1, est_samples))) if est_samples > 0 else min(95, samples_done)
                 if samples_done % 5 == 0 or samples_done == 1:
@@ -1064,6 +1151,17 @@ class MultiCameraManager:
                         )
 
             cap.release()
+            if replay_writer is not None:
+                replay_writer.release()
+
+            # Prune old replay files, keep latest 2 to save Render disk
+            try:
+                old_replays = sorted(videos_dir.glob("gate_replay_*.mp4"), key=lambda p: p.stat().st_mtime, reverse=True)
+                for old_p in old_replays[2:]:
+                    old_p.unlink(missing_ok=True)
+            except Exception:
+                pass
+            replay_ready = replay_path.exists() and replay_path.stat().st_size > 0
             net_entered = max(0, sheep_in - sheep_out)
             elapsed = round(time.perf_counter() - t_start, 1)
             snap_name: Optional[str] = None
@@ -1122,6 +1220,8 @@ class MultiCameraManager:
                         "net_entered": net_entered,
                         "elapsed_sec": elapsed,
                         "snapshot_filename": snap_name,
+                        "replay_ready": replay_ready,
+                        "replay_path": str(replay_path) if replay_ready else None,
                         "message": msg,
                     }
                 )

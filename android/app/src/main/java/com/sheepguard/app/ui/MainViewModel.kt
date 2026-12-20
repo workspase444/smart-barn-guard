@@ -127,12 +127,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _pendingGateVideo = MutableStateFlow<PendingGateVideo?>(null)
     val pendingGateVideo: StateFlow<PendingGateVideo?> = _pendingGateVideo.asStateFlow()
 
+    private val _replayJob = MutableStateFlow<GateJobStatus?>(null)
+    val replayJob: StateFlow<GateJobStatus?> = _replayJob.asStateFlow()
+
+    private val _replayFrame = MutableStateFlow<Bitmap?>(null)
+    val replayFrame: StateFlow<Bitmap?> = _replayFrame.asStateFlow()
+
+    private val _replayPaused = MutableStateFlow(false)
+    val replayPaused: StateFlow<Boolean> = _replayPaused.asStateFlow()
+
+    private val _replaySlow = MutableStateFlow(false)
+    val replaySlow: StateFlow<Boolean> = _replaySlow.asStateFlow()
+
     private var webSocket: WebSocket? = null
     private var streamJob: Job? = null
     private var reconnectJob: Job? = null
     private var autoRefreshJob: Job? = null
     private var recTimerJob: Job? = null
     private var gateJobPoll: Job? = null
+    private var replayStreamJob: Job? = null
 
     init {
         createNotificationChannel()
@@ -698,10 +711,64 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                         refreshEvents()
                         _toastMessage.value = cur.message
+                        if (cur.status == "done" && cur.replayReady) {
+                            openGateReplay(cur)
+                        }
                         break
                     }
                 }
                 delay(900)
+            }
+        }
+    }
+
+    fun openGateReplay(job: GateJobStatus) {
+        _replayJob.value = job
+        _replayPaused.value = false
+        startReplayStream()
+    }
+
+    fun closeGateReplay() {
+        replayStreamJob?.cancel()
+        replayStreamJob = null
+        _replayJob.value = null
+        _replayFrame.value = null
+        _replayPaused.value = false
+    }
+
+    fun toggleReplayPause() {
+        val next = !_replayPaused.value
+        _replayPaused.value = next
+        if (next) {
+            replayStreamJob?.cancel()
+        } else {
+            startReplayStream()
+        }
+    }
+
+    fun toggleReplaySpeed() {
+        _replaySlow.value = !_replaySlow.value
+        if (!_replayPaused.value) {
+            startReplayStream()
+        }
+    }
+
+    private fun startReplayStream() {
+        val job = _replayJob.value ?: return
+        val base = activeBaseUrl()
+        val speed = if (_replaySlow.value) 0.5f else 1.0f
+        replayStreamJob?.cancel()
+        replayStreamJob = viewModelScope.launch(Dispatchers.IO) {
+            while (isActive && _replayJob.value != null && !_replayPaused.value) {
+                client.streamGateReplay(
+                    baseUrl = base,
+                    jobId = job.jobId,
+                    speed = speed,
+                    isActive = { isActive && _replayJob.value != null && !_replayPaused.value },
+                    onFrame = { bmp -> _replayFrame.value = bmp },
+                    onError = { }
+                )
+                delay(500)
             }
         }
     }

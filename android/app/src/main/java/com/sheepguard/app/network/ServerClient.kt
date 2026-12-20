@@ -342,6 +342,7 @@ class ServerClient {
             elapsedSec = o.optDouble("elapsed_sec", 0.0),
             bindCamera = o.optBoolean("bind_camera", false),
             snapshotFilename = if (o.isNull("snapshot_filename")) null else o.optString("snapshot_filename").ifBlank { null },
+            replayReady = o.optBoolean("replay_ready", false),
             message = o.optString("message", "")
         )
     }
@@ -570,7 +571,27 @@ class ServerClient {
         onError: (String) -> Unit
     ) {
         val path = if (!camId.isNullOrBlank()) "/api/cameras/$camId/stream" else "/api/stream"
-        val url = "${normalizeBaseUrl(baseUrl)}$path"
+        streamMjpegUrl("${normalizeBaseUrl(baseUrl)}$path", isActive, onFrame, onError)
+    }
+
+    fun streamGateReplay(
+        baseUrl: String,
+        jobId: String,
+        speed: Float = 1.0f,
+        isActive: () -> Boolean,
+        onFrame: (Bitmap) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val url = "${normalizeBaseUrl(baseUrl)}/api/gate/jobs/$jobId/replay?speed=$speed&loop=true"
+        streamMjpegUrl(url, isActive, onFrame, onError)
+    }
+
+    private fun streamMjpegUrl(
+        url: String,
+        isActive: () -> Boolean,
+        onFrame: (Bitmap) -> Unit,
+        onError: (String) -> Unit
+    ) {
         val req = Request.Builder().url(url).get().build()
         try {
             streamClient.newCall(req).execute().use { resp ->

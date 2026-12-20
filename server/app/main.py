@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 import httpx
+import cv2
 from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
@@ -469,6 +470,50 @@ def get_gate_job_status(job_id: str):
     if job is None:
         raise HTTPException(status_code=404, detail="Gate job not found")
     return {"ok": True, **job}
+
+
+@app.get("/api/gate/jobs/{job_id}/video")
+def get_gate_job_video(job_id: str):
+    replay_path = manager.get_gate_job_replay_path(job_id)
+    if replay_path is None:
+        raise HTTPException(status_code=404, detail="Replay video not ready")
+    return FileResponse(str(replay_path), media_type="video/mp4", filename=replay_path.name)
+
+
+@app.get("/api/gate/jobs/{job_id}/replay")
+def stream_gate_job_replay(job_id: str, speed: float = 1.0, loop: bool = True):
+    replay_path = manager.get_gate_job_replay_path(job_id)
+    if replay_path is None:
+        raise HTTPException(status_code=404, detail="Replay video not ready")
+    job = manager.get_gate_job(job_id) or {}
+    base_fps = float(job.get("replay_fps") or 10.0)
+    play_fps = max(2.0, min(24.0, base_fps * max(0.25, min(2.0, speed))))
+    interval = 1.0 / play_fps
+
+    async def generate():
+        cap = cv2.VideoCapture(str(replay_path))
+        if not cap.isOpened():
+            return
+        try:
+            while True:
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    if not loop:
+                        break
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                    await asyncio.sleep(0.35)
+                    continue
+                ok_jpg, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 76])
+                if ok_jpg:
+                    yield (
+                        b"--frame\r\n"
+                        b"Content-Type: image/jpeg\r\n\r\n" + buf.tobytes() + b"\r\n"
+                    )
+                await asyncio.sleep(interval)
+        finally:
+            cap.release()
+
+    return StreamingResponse(generate(), media_type="multipart/x-mixed-replace; boundary=frame")
 
 
 @app.get("/api/cameras/presets")

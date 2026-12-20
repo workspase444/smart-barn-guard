@@ -245,6 +245,13 @@ def test_gate_video_upload_and_direction_flip():
                 final = client.get(f"/api/gate/jobs/{job_id}").json()
                 assert final["status"] == "done"
                 assert final["progress"] == 100
+                assert final["replay_ready"] is True
+                rv = client.get(f"/api/gate/jobs/{job_id}/video")
+                assert rv.status_code == 200
+                assert len(rv.content) > 0
+                rr = client.get(f"/api/gate/jobs/{job_id}/replay?loop=false")
+                assert rr.status_code == 200
+                assert b"--frame" in rr.content
         finally:
             app_cfg_mod.CONFIG_PATH = orig_cfg_path
 

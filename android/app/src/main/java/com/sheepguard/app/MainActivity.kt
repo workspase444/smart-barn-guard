@@ -361,6 +361,7 @@ fun SimpleHomeTab(
     val gateRecSec by vm.gateRecordingSeconds.collectAsState()
     val gateJob by vm.activeGateJob.collectAsState()
     val pendingGateVid by vm.pendingGateVideo.collectAsState()
+    val replayJob by vm.replayJob.collectAsState()
     val isRecording = gateRecActive || status.recordingActive
     val isGateJobRunning = gateJob?.status == "running"
 
@@ -561,20 +562,39 @@ fun SimpleHomeTab(
                 }
             }
 
-            if (gateJob != null && gateJob?.status == "done" && gateJob?.bindCamera == false) {
+            if (gateJob != null && gateJob?.status == "done" && (gateJob?.bindCamera == false || gateJob?.replayReady == true)) {
                 Surface(
                     color = Color(0xFF0A2E1A),
                     shape = RoundedCornerShape(12.dp),
                     border = BorderStroke(1.dp, PrimaryGreen.copy(alpha = 0.6f)),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text(
-                        text = "${gateJob!!.message} (مستقل عن الكاميرات)",
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = Color(0xFF86EFAC)
-                    )
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = if (gateJob!!.bindCamera) gateJob!!.message else "${gateJob!!.message} (مستقل عن الكاميرات)",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color(0xFF86EFAC)
+                        )
+                        if (gateJob!!.replayReady) {
+                            OutlinedButton(
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    vm.openGateReplay(gateJob!!)
+                                },
+                                modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 44.dp),
+                                border = BorderStroke(1.dp, PrimaryGreen),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFF86EFAC))
+                            ) {
+                                Icon(Icons.Rounded.PlayCircle, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("مشاهدة فيديو العدّ (المربعات والنقاط)", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                            }
+                        }
+                    }
                 }
             }
 
@@ -809,6 +829,108 @@ fun SimpleHomeTab(
 
     pendingGateVid?.let { pending ->
         GateVideoLineDialog(pending = pending, vm = vm)
+    }
+
+    replayJob?.let { rep ->
+        GateReplayDialog(job = rep, vm = vm)
+    }
+}
+
+@Composable
+private fun GateReplayDialog(
+    job: com.sheepguard.app.data.GateJobStatus,
+    vm: MainViewModel
+) {
+    val frame by vm.replayFrame.collectAsState()
+    val paused by vm.replayPaused.collectAsState()
+    val slow by vm.replaySlow.collectAsState()
+
+    Dialog(onDismissRequest = { vm.closeGateReplay() }) {
+        SimpleCard(containerColor = CardBg, borderColor = PrimaryGreen) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("إعادة عرض طريقة العدّ", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = TextMain)
+                    Surface(color = PrimaryGreen.copy(alpha = 0.16f), shape = RoundedCornerShape(8.dp)) {
+                        Text(
+                            "دخل ${job.netEntered}",
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            color = PrimaryGreen,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp
+                        )
+                    }
+                }
+                Text(
+                    "المربع الأخضر: قبل الخط • المربع الذهبي والنقطة: تم احتساب دخوله",
+                    fontSize = 11.sp,
+                    color = TextMuted
+                )
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(340.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color.Black),
+                    contentAlignment = Alignment.Center
+                ) {
+                    val bmp = frame
+                    if (bmp != null) {
+                        Image(
+                            bitmap = bmp.asImageBitmap(),
+                            contentDescription = "فيديو نتيجة العدّ",
+                            modifier = Modifier.fillMaxSize(),
+                            contentScale = ContentScale.Fit
+                        )
+                    } else {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(28.dp), color = PrimaryGreen, strokeWidth = 2.dp)
+                            Text("جاري تشغيل الفيديو المؤشّر...", fontSize = 12.sp, color = TextMuted)
+                        }
+                    }
+                }
+
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = { vm.toggleReplayPause() },
+                        modifier = Modifier.weight(1f).defaultMinSize(minHeight = 46.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (paused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(if (paused) "تشغيل" else "إيقاف", fontSize = 12.sp)
+                    }
+                    OutlinedButton(
+                        onClick = { vm.toggleReplaySpeed() },
+                        modifier = Modifier.weight(1f).defaultMinSize(minHeight = 46.dp)
+                    ) {
+                        Icon(Icons.Rounded.SlowMotionVideo, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(if (slow) "بطيء 0.5x" else "سرعة 1x", fontSize = 12.sp)
+                    }
+                }
+
+                Button(
+                    onClick = { vm.closeGateReplay() },
+                    modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 48.dp)
+                ) {
+                    Text("إغلاق", fontWeight = FontWeight.Bold)
+                }
+            }
+        }
     }
 }
 
