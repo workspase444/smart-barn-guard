@@ -193,22 +193,26 @@ class SceneTracker:
         matched_trk = set()
 
         track_ids = list(self._tracks.keys())
-        # Greedy matching by IoU + velocity-predicted centroid proximity
+        # Greedy matching by IoU + velocity-predicted centroid proximity (with area-ratio guard)
         pairs: List[Tuple[float, int, int]] = []
         for tid in track_ids:
             trk = self._tracks[tid]
+            trk_area = max(1, (trk.bbox[2] - trk.bbox[0]) * (trk.bbox[3] - trk.bbox[1]))
             lookahead = min(3, trk.missed_frames + 1)
             pred_cx = trk.cx_norm + trk.vx_norm * lookahead
             pred_cy = trk.cy_norm + trk.vy_norm * lookahead
             for di, det in enumerate(detections):
                 if det.class_id != trk.class_id:
                     continue
+                det_area = max(1, (det.bbox[2] - det.bbox[0]) * (det.bbox[3] - det.bbox[1]))
+                area_ratio = det_area / float(trk_area)
                 iou_val = _iou(trk.bbox, det.bbox)
                 raw_dist = math.hypot(det.cx_norm - trk.cx_norm, det.cy_norm - trk.cy_norm)
                 pred_dist = math.hypot(det.cx_norm - pred_cx, det.cy_norm - pred_cy)
                 dist = min(raw_dist, pred_dist)
-                if iou_val >= 0.10 or dist <= 0.30:
-                    score = iou_val + max(0.0, 0.30 - dist)
+                max_dist = 0.22
+                if iou_val >= 0.14 or (dist <= max_dist and 0.38 <= area_ratio <= 2.6):
+                    score = iou_val + max(0.0, 0.22 - dist)
                     pairs.append((score, tid, di))
 
         pairs.sort(key=lambda x: x[0], reverse=True)

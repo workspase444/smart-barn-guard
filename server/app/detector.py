@@ -41,14 +41,15 @@ def _merge_boxes_nms_and_containment(
             idx = int(raw_idx[0]) if isinstance(raw_idx, (list, tuple, np.ndarray)) else int(raw_idx)
             kept_cands.append(cls_cands[idx])
 
-        # Sort high-confidence first and drop small boxes largely contained inside larger boxes
+        # Sort high-confidence first and drop smaller sub-boxes (e.g. sheep head) contained inside body boxes
         kept_cands.sort(key=lambda d: d.confidence, reverse=True)
         final_cls: List[Detection] = []
         for cand in kept_cands:
             x1, y1, x2, y2 = cand.bbox
             area_c = max(1, (x2 - x1) * (y2 - y1))
             suppressed = False
-            for kept in final_cls:
+            replace_idx: Optional[int] = None
+            for idx_k, kept in enumerate(final_cls):
                 kx1, ky1, kx2, ky2 = kept.bbox
                 ix1 = max(x1, kx1)
                 iy1 = max(y1, ky1)
@@ -57,11 +58,17 @@ def _merge_boxes_nms_and_containment(
                 if ix2 > ix1 and iy2 > iy1:
                     inter = (ix2 - ix1) * (iy2 - iy1)
                     area_k = max(1, (kx2 - kx1) * (ky2 - ky1))
-                    if inter / float(min(area_c, area_k)) >= containment_thr:
+                    if inter / float(area_c) >= containment_thr:
                         suppressed = True
                         break
+                    if inter / float(area_k) >= containment_thr and cand.confidence >= 0.35:
+                        replace_idx = idx_k
+                        break
             if not suppressed:
-                final_cls.append(cand)
+                if replace_idx is not None:
+                    final_cls[replace_idx] = cand
+                else:
+                    final_cls.append(cand)
         merged.extend(final_cls)
     return merged
 
@@ -329,7 +336,13 @@ class OnnxYoloDetector:
                     )
                 )
 
-        return detections
+        return _merge_boxes_nms_and_containment(
+            detections,
+            sheep_thr=sheep_thr,
+            person_thr=person_thr,
+            iou_thr=iou_thr,
+            containment_thr=0.65,
+        )
 
     def detect_tiled(
         self,
