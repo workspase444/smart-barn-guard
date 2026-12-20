@@ -86,21 +86,26 @@ def _filter_nested_boxes(boxes: List[Dict[str, Any]], containment_thr: float = 0
 
 @app.cls(
     image=image,
-    gpu="T4",
+    gpu=os.environ.get("MODAL_GPU") or None,
+    cpu=4.0,
+    memory=8192,
     scaledown_window=60,
     timeout=180,
 )
 class SheepCounterService:
     @modal.enter()
     def load_models(self) -> None:
+        import torch
         from sahi import AutoDetectionModel
         from sahi.models.ultralytics import UltralyticsDetectionModel
         from ultralytics import RTDETR, YOLO
 
+        self.device_str = "cuda:0" if torch.cuda.is_available() else "cpu"
+        self.use_cuda = torch.cuda.is_available()
         self.yolo_path = f"{MODELS_DIR}/yolo11m.pt"
         self.rtdetr_path = f"{MODELS_DIR}/rtdetr-l.pt"
 
-        # Preload Ultralytics models onto T4 CUDA for fast on-demand wakeups
+        # Preload Ultralytics models cleanly on CUDA T4 (if enabled) or 4-vCPU container
         self.yolo_native = YOLO(self.yolo_path)
         self.rtdetr_native = RTDETR(self.rtdetr_path)
 
@@ -108,14 +113,14 @@ class SheepCounterService:
             model_type="ultralytics",
             model_path=self.yolo_path,
             confidence_threshold=0.28,
-            device="cuda:0",
+            device=self.device_str,
         )
         # Try SAHI wrapper with preloaded RT-DETR; fall back to SAHI YOLO11m if wrapper differs
         try:
             self.sahi_rtdetr = UltralyticsDetectionModel(
                 model=self.rtdetr_native,
                 confidence_threshold=0.28,
-                device="cuda:0",
+                device=self.device_str,
             )
         except Exception:
             self.sahi_rtdetr = None
@@ -183,8 +188,8 @@ class SheepCounterService:
                 iou=0.55,
                 imgsz=960,
                 classes=[SHEEP_CLASS_ID],
-                device=0,
-                half=True,
+                device=0 if self.use_cuda else "cpu",
+                half=self.use_cuda,
                 verbose=False,
             )
             if results and results[0].boxes is not None:
@@ -222,7 +227,7 @@ class SheepCounterService:
             "class_id": SHEEP_CLASS_ID,
             "use_sahi": use_sahi,
             "model": used_model,
-            "gpu": "NVIDIA T4",
+            "compute": "NVIDIA T4" if self.use_cuda else "CPU 4-vCPU (8GB)",
             "scaledown_window": 60,
             "inference_ms": elapsed_ms,
             "width": w,
