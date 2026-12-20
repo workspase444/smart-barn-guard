@@ -298,6 +298,7 @@ class ServerClient {
         gateEnd: NormPoint = NormPoint(0.95f, 0.62f),
         inDirection: String = "right_to_left",
         oneWay: Boolean = true,
+        highAccuracy: Boolean = true,
         camId: String? = null
     ): GateJobStatus? {
         val url = "${normalizeBaseUrl(baseUrl)}/api/gate/count-video"
@@ -310,6 +311,7 @@ class ServerClient {
             .addFormDataPart("gate_end_y", gateEnd.y.toString())
             .addFormDataPart("gate_in_direction", inDirection)
             .addFormDataPart("one_way", oneWay.toString())
+            .addFormDataPart("high_accuracy", highAccuracy.toString())
         if (!camId.isNullOrBlank()) {
             builder.addFormDataPart("camera_id", camId)
         }

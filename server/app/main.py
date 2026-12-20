@@ -439,6 +439,7 @@ def upload_and_count_gate_video(
     gate_end_y: float = Form(0.62),
     gate_in_direction: str = Form("right_to_left"),
     one_way: bool = Form(True),
+    high_accuracy: bool = Form(True),
 ):
     videos_dir = DATA_DIR / "videos"
     videos_dir.mkdir(parents=True, exist_ok=True)
@@ -460,6 +461,7 @@ def upload_and_count_gate_video(
         delete_after=True,
         gate_line=custom_line,
         bind_camera=False,
+        high_accuracy=bool(high_accuracy),
     )
     return {"ok": True, **job}
 

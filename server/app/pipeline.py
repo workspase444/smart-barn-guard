@@ -128,7 +128,9 @@ class DetectorManager:
             )
 
     def infer_gate_frame(self, frame_bgr: np.ndarray, app_cfg: AppConfig) -> List[Detection]:
-        """Fast sheep-only detection optimized for sequential gate-entry video analysis (no Modal)."""
+        """High-recall sheep-only detection optimized for sequential gate-entry video analysis (no Modal)."""
+        gate_conf = min(app_cfg.conf_threshold, 0.22)
+        gate_iou = max(app_cfg.iou_threshold, 0.60)
         with self._lock:
             if is_cloud_cpu_only():
                 onnx_416 = MODELS_DIR / "yolo11n_416.onnx"
@@ -136,17 +138,17 @@ class DetectorManager:
                     self._fast_gate_det = OnnxYoloDetector(
                         model_path=str(onnx_416),
                         input_size=416,
-                        conf_threshold=app_cfg.conf_threshold,
+                        conf_threshold=gate_conf,
                         person_conf_threshold=app_cfg.person_conf_threshold,
-                        iou_threshold=app_cfg.iou_threshold,
+                        iou_threshold=gate_iou,
                         auto_night_enhance=app_cfg.auto_night_enhance,
                     )
                 if self._fast_gate_det is not None and self._fast_gate_det.is_ready:
                     return self._fast_gate_det.detect(
                         frame_bgr,
-                        app_cfg.conf_threshold,
+                        gate_conf,
                         app_cfg.person_conf_threshold,
-                        app_cfg.iou_threshold,
+                        gate_iou,
                         target_classes=(18,),
                     )
             if not self.detector.is_ready:
@@ -154,16 +156,16 @@ class DetectorManager:
             if isinstance(self.detector, HighAccuracyGpuDetector):
                 return self.detector.detect(
                     frame_bgr,
-                    app_cfg.conf_threshold,
+                    gate_conf,
                     app_cfg.person_conf_threshold,
-                    app_cfg.iou_threshold,
+                    gate_iou,
                     target_classes=(18,),
                 )
             return self.detector.detect(
                 frame_bgr,
-                app_cfg.conf_threshold,
+                gate_conf,
                 app_cfg.person_conf_threshold,
-                app_cfg.iou_threshold,
+                gate_iou,
                 target_classes=(18,),
             )
 
@@ -935,6 +937,7 @@ class MultiCameraManager:
         delete_after: bool = True,
         gate_line: Optional[GateLine] = None,
         bind_camera: bool = False,
+        high_accuracy: bool = True,
     ) -> Dict[str, Any]:
         worker = self.get_worker(cam_id) if (bind_camera or cam_id) else None
         target_cam_id = worker.cam_cfg.id if (worker is not None and bind_camera) else (cam_id or "")
@@ -943,6 +946,7 @@ class MultiCameraManager:
             "job_id": job_id,
             "camera_id": target_cam_id,
             "bind_camera": bool(bind_camera),
+            "high_accuracy": bool(high_accuracy),
             "status": "running",
             "progress": 0,
             "frames_done": 0,
@@ -954,8 +958,8 @@ class MultiCameraManager:
             "snapshot_filename": None,
             "replay_ready": False,
             "replay_path": None,
-            "replay_fps": 8.0 if is_cloud_cpu_only() else 12.0,
-            "message": "جاري فحص فيديو الدخول وحساب الصافي بدون Modal...",
+            "replay_fps": 12.0,
+            "message": "جاري فحص الفيديو إطاراً بإطار بدقة عالية (بدون Modal)...",
             "error": None,
         }
         with self._lock:
@@ -964,7 +968,7 @@ class MultiCameraManager:
         self.broadcast_status()
         threading.Thread(
             target=self._run_gate_video_job,
-            args=(job_id, Path(video_path), target_cam_id, delete_after, gate_line, bind_camera),
+            args=(job_id, Path(video_path), target_cam_id, delete_after, gate_line, bind_camera, high_accuracy),
             name=f"GateJob-{job_id}",
             daemon=True,
         ).start()
@@ -1045,6 +1049,7 @@ class MultiCameraManager:
         delete_after: bool,
         custom_gate_line: Optional[GateLine] = None,
         bind_camera: bool = False,
+        high_accuracy: bool = True,
     ) -> None:
         t_start = time.perf_counter()
         try:
@@ -1062,9 +1067,13 @@ class MultiCameraManager:
                 src_fps = 25.0
             total_src = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
 
-            sample_fps = 8.0 if is_cloud_cpu_only() else 12.0
-            step = max(1, int(round(src_fps / sample_fps)))
+            sample_fps = min(src_fps, 30.0) if high_accuracy else 15.0
+            step = max(1, int(round(src_fps / max(1.0, sample_fps))))
             est_samples = max(1, total_src // step) if total_src > 0 else 0
+            replay_stride = max(1, int(round(sample_fps / 12.0)))
+            replay_fps = min(12.0, sample_fps / replay_stride)
+            with self._lock:
+                self._gate_jobs[job_id]["replay_fps"] = replay_fps
 
             worker = self.get_worker(cam_id) if (bind_camera and cam_id) else None
             if custom_gate_line is not None:
@@ -1085,7 +1094,7 @@ class MultiCameraManager:
                 }
             )
 
-            tracker = SceneTracker(max_missed=14)
+            tracker = SceneTracker(max_missed=24 if high_accuracy else 18)
             motion_gate = MotionGate()
             sheep_in = 0
             sheep_out = 0
@@ -1113,26 +1122,29 @@ class MultiCameraManager:
                 samples_done += 1
                 last_frame = frame
 
+                crossed_now = False
                 moved, _ = motion_gate.check(frame, self.cfg.motion_threshold)
                 has_active_tracks = len(tracker._tracks) > 0
                 if moved or has_active_tracks or samples_done == 1:
                     dets = self.detector_mgr.infer_gate_frame(frame, self.cfg)
                     res = tracker.update(dets, rule_cfg)
                     last_res = res
+                    crossed_now = res.new_sheep_in > 0 or res.new_sheep_out > 0
                     sheep_in += res.new_sheep_in
                     sheep_out += res.new_sheep_out
 
-                ann_frame = self._annotate_gate_replay_frame(frame, gate_line, last_res, sheep_in, sheep_out)
-                if replay_writer is None:
-                    ah, aw = ann_frame.shape[:2]
-                    replay_writer = cv2.VideoWriter(
-                        str(replay_path),
-                        cv2.VideoWriter_fourcc(*"mp4v"),
-                        float(sample_fps),
-                        (aw, ah),
-                    )
-                if replay_writer is not None and replay_writer.isOpened():
-                    replay_writer.write(ann_frame)
+                if (samples_done - 1) % replay_stride == 0 or crossed_now:
+                    ann_frame = self._annotate_gate_replay_frame(frame, gate_line, last_res, sheep_in, sheep_out)
+                    if replay_writer is None:
+                        ah, aw = ann_frame.shape[:2]
+                        replay_writer = cv2.VideoWriter(
+                            str(replay_path),
+                            cv2.VideoWriter_fourcc(*"mp4v"),
+                            float(replay_fps),
+                            (aw, ah),
+                        )
+                    if replay_writer is not None and replay_writer.isOpened():
+                        replay_writer.write(ann_frame)
 
                 net_entered = max(0, sheep_in - sheep_out)
                 prog = min(99, int((samples_done * 100) / max(1, est_samples))) if est_samples > 0 else min(95, samples_done)

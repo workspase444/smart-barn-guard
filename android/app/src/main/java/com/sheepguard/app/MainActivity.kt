@@ -945,6 +945,7 @@ private fun GateVideoLineDialog(
     var tapStage by remember(pending.uri) { mutableIntStateOf(0) }
     var inDirection by remember(pending.uri) { mutableStateOf("right_to_left") }
     var oneWay by remember(pending.uri) { mutableStateOf(true) }
+    var highAccuracy by remember(pending.uri) { mutableStateOf(true) }
     var boxSize by remember { mutableStateOf(IntSize(1, 1)) }
 
     Dialog(onDismissRequest = { vm.dismissPendingGateVideo() }) {
@@ -1073,6 +1074,18 @@ private fun GateVideoLineDialog(
                     Switch(checked = oneWay, onCheckedChange = { oneWay = it })
                 }
 
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("فحص كل الإطارات (دقة 100%)", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = TextMain)
+                        Text("أدق عدّ بدون تفويت الغنم السريع — أبطأ على الإنترنت وسريع محلياً", fontSize = 11.sp, color = TextMuted)
+                    }
+                    Switch(checked = highAccuracy, onCheckedChange = { highAccuracy = it })
+                }
+
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedButton(
                         onClick = { vm.dismissPendingGateVideo() },
@@ -1083,7 +1096,7 @@ private fun GateVideoLineDialog(
                     Button(
                         onClick = {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            vm.submitPendingGateVideo(startPt, endPt, inDirection, oneWay)
+                            vm.submitPendingGateVideo(startPt, endPt, inDirection, oneWay, highAccuracy)
                         },
                         modifier = Modifier.weight(1.3f).defaultMinSize(minHeight = 48.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = PrimaryGreen)

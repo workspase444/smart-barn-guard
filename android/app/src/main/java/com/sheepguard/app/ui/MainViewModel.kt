@@ -629,7 +629,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         startPt: NormPoint,
         endPt: NormPoint,
         inDirection: String,
-        oneWay: Boolean
+        oneWay: Boolean,
+        highAccuracy: Boolean = true
     ) {
         val pending = _pendingGateVideo.value ?: return
         _pendingGateVideo.value = null
@@ -639,6 +640,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             gateEnd = endPt,
             inDirection = inDirection,
             oneWay = oneWay,
+            highAccuracy = highAccuracy,
             camId = null
         )
     }
@@ -649,6 +651,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         gateEnd: NormPoint = NormPoint(0.95f, 0.62f),
         inDirection: String = "right_to_left",
         oneWay: Boolean = true,
+        highAccuracy: Boolean = true,
         camId: String? = null
     ) {
         val base = activeBaseUrl()
@@ -676,6 +679,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     gateEnd = gateEnd,
                     inDirection = inDirection,
                     oneWay = oneWay,
+                    highAccuracy = highAccuracy,
                     camId = camId
                 )
                 if (job == null || job.jobId.isBlank()) {
