@@ -8,7 +8,9 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.media.RingtoneManager
+import android.net.Uri
 import android.os.Build
+import android.provider.OpenableColumns
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -18,6 +20,8 @@ import com.sheepguard.app.data.CameraPreset
 import com.sheepguard.app.data.CameraTestResult
 import com.sheepguard.app.data.ConnectionMode
 import com.sheepguard.app.data.GuardEvent
+import com.sheepguard.app.data.NormPoint
+import com.sheepguard.app.data.OnDemandCountResult
 import com.sheepguard.app.data.ServerStatus
 import com.sheepguard.app.network.ServerClient
 import kotlinx.coroutines.Dispatchers
@@ -59,6 +63,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _selectedCamId = MutableStateFlow("cam_1")
     val selectedCamId: StateFlow<String> = _selectedCamId.asStateFlow()
+
+    private val _lastPhotoCountResult = MutableStateFlow<OnDemandCountResult?>(null)
+    val lastPhotoCountResult: StateFlow<OnDemandCountResult?> = _lastPhotoCountResult.asStateFlow()
 
     private val _mode = MutableStateFlow(
         if (prefs.getString("mode", "REMOTE") == "LOCAL") ConnectionMode.LOCAL else ConnectionMode.REMOTE
@@ -192,12 +199,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setCountingMode(
         detectorBackend: String? = null,
         denseFlockMode: Boolean? = null,
-        pointMode: Boolean? = null
+        pointMode: Boolean? = null,
+        roiYMin: Double? = null
     ) {
         val base = activeBaseUrl()
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                client.updateMode(base, detectorBackend, denseFlockMode, pointMode)?.let {
+                client.updateMode(base, detectorBackend, denseFlockMode, pointMode, roiYMin)?.let {
                     _status.value = it
                 }
             } catch (e: Exception) {
@@ -230,7 +238,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         applyImmediately: Boolean,
         role: String = "both",
         cameraName: String = "",
-        createNew: Boolean = false
+        createNew: Boolean = false,
+        cameraId: String = ""
     ) {
         val base = activeBaseUrl()
         _testingCamera.value = true
@@ -239,7 +248,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val res = client.buildAndTestCamera(
                     base, brand, ip, port, username, password, channel, quality,
-                    applyImmediately, role, cameraName, createNew
+                    applyImmediately, role, cameraName, createNew, cameraId
                 )
                 _cameraTestResult.value = res
                 if (res.ok && applyImmediately) {
@@ -253,6 +262,136 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _cameraTestResult.value = CameraTestResult(false, "", "خطأ في الاتصال بالسيرفر: ${e.message}")
             } finally {
                 _testingCamera.value = false
+            }
+        }
+    }
+
+    fun toggleCameraArmed(camId: String, armed: Boolean) {
+        val base = activeBaseUrl()
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                if (client.setCameraArmed(base, camId, armed)) {
+                    client.fetchStatus(base)?.let { st ->
+                        _status.value = st
+                        cacheCamerasIfConfigured(base, st)
+                    }
+                    refreshEvents()
+                    _toastMessage.value = if (armed) "تم تفعيل حراسة الكاميرا" else "تم إيقاف حراسة الكاميرا"
+                }
+            } catch (e: Exception) {
+                _toastMessage.value = "خطأ: ${e.message}"
+            }
+        }
+    }
+
+    fun setCameraCountingMode(camId: String, denseFlockMode: Boolean? = null, pointMode: Boolean? = null) {
+        val base = activeBaseUrl()
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                if (client.updateCameraMode(base, camId, denseFlockMode, pointMode)) {
+                    client.fetchStatus(base)?.let { st ->
+                        _status.value = st
+                        cacheCamerasIfConfigured(base, st)
+                    }
+                }
+            } catch (e: Exception) {
+                _toastMessage.value = "خطأ: ${e.message}"
+            }
+        }
+    }
+
+    fun resetCameraCounts(camId: String) {
+        val base = activeBaseUrl()
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                if (client.resetCameraCounts(base, camId)) {
+                    client.fetchStatus(base)?.let { _status.value = it }
+                    _toastMessage.value = "تم تصفير عدّاد الكاميرا"
+                }
+            } catch (e: Exception) {
+                _toastMessage.value = "خطأ: ${e.message}"
+            }
+        }
+    }
+
+    fun saveCameraZones(camId: String, gateStart: NormPoint?, gateEnd: NormPoint?, roiPolygon: List<NormPoint>) {
+        val base = activeBaseUrl()
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val ok = client.saveCameraZones(base, camId, gateStart, gateEnd, roiPolygon)
+                if (ok) {
+                    client.fetchStatus(base)?.let { st ->
+                        _status.value = st
+                        cacheCamerasIfConfigured(base, st)
+                    }
+                    _toastMessage.value = "تم حفظ حدود الحراسة وخط البوابة"
+                } else {
+                    _toastMessage.value = "تعذّر حفظ الحدود"
+                }
+            } catch (e: Exception) {
+                _toastMessage.value = "خطأ: ${e.message}"
+            }
+        }
+    }
+
+    private fun readUriBytesAndName(uri: Uri): Pair<ByteArray, String>? {
+        val cr = getApplication<Application>().contentResolver
+        var fileName = "upload_${System.currentTimeMillis()}.jpg"
+        cr.query(uri, null, null, null, null)?.use { cursor ->
+            val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (idx >= 0 && cursor.moveToFirst()) {
+                fileName = cursor.getString(idx) ?: fileName
+            }
+        }
+        val bytes = cr.openInputStream(uri)?.use { it.readBytes() } ?: return null
+        return bytes to fileName
+    }
+
+    fun countImageFromPhoneUri(uri: Uri, useSahi: Boolean = true) {
+        val base = activeBaseUrl()
+        if (base.isBlank()) return
+        _countingOnDemand.value = true
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val pair = readUriBytesAndName(uri)
+                if (pair == null) {
+                    _toastMessage.value = "تعذّر قراءة الصورة من الهاتف"
+                    return@launch
+                }
+                val res = client.countUploadedImage(base, pair.first, pair.second, useSahi)
+                _lastPhotoCountResult.value = res
+                _toastMessage.value = if (res.ok) {
+                    "النتيجة: ${res.count} رأس (${res.inferenceMs.toInt()} ms)"
+                } else {
+                    "فشل العدّ: ${res.message}"
+                }
+            } catch (e: Exception) {
+                _toastMessage.value = "خطأ في عدّ الصورة: ${e.message}"
+            } finally {
+                _countingOnDemand.value = false
+            }
+        }
+    }
+
+    fun uploadMediaFromPhoneUri(camId: String?, uri: Uri) {
+        val base = activeBaseUrl()
+        if (base.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val pair = readUriBytesAndName(uri)
+                if (pair == null) {
+                    _toastMessage.value = "تعذّر قراءة الملف"
+                    return@launch
+                }
+                val ok = client.uploadCameraMedia(base, camId, pair.first, pair.second)
+                if (ok) {
+                    client.fetchStatus(base)?.let { _status.value = it }
+                    _toastMessage.value = "تم رفع وتشغيل الملف على الكاميرا"
+                } else {
+                    _toastMessage.value = "فشل رفع الملف"
+                }
+            } catch (e: Exception) {
+                _toastMessage.value = "خطأ: ${e.message}"
             }
         }
     }

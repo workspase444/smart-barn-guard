@@ -1,5 +1,10 @@
 package com.sheepguard.app.data
 
+data class NormPoint(
+    val x: Float,
+    val y: Float
+)
+
 data class CameraInfo(
     val id: String,
     val name: String,
@@ -7,7 +12,11 @@ data class CameraInfo(
     val status: String = "idle",
     val videoSource: String = "",
     val armed: Boolean = true,
+    val pointMode: Boolean = true,
+    val denseFlockMode: Boolean = false,
     val liveSheep: Int = 0,
+    val sheepIn: Int = 0,
+    val sheepOut: Int = 0,
     val intruderActive: Boolean = false
 )
 

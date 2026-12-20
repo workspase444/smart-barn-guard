@@ -6,9 +6,11 @@ import com.sheepguard.app.data.CameraInfo
 import com.sheepguard.app.data.CameraPreset
 import com.sheepguard.app.data.CameraTestResult
 import com.sheepguard.app.data.GuardEvent
+import com.sheepguard.app.data.NormPoint
 import com.sheepguard.app.data.OnDemandCountResult
 import com.sheepguard.app.data.ServerStatus
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -66,13 +68,15 @@ class ServerClient {
         baseUrl: String,
         detectorBackend: String? = null,
         denseFlockMode: Boolean? = null,
-        pointMode: Boolean? = null
+        pointMode: Boolean? = null,
+        roiYMin: Double? = null
     ): ServerStatus? {
         val url = "${normalizeBaseUrl(baseUrl)}/api/mode"
         val json = JSONObject()
         detectorBackend?.let { json.put("detector_backend", it) }
         denseFlockMode?.let { json.put("dense_flock_mode", it) }
         pointMode?.let { json.put("point_mode", it) }
+        roiYMin?.let { json.put("roi_y_min", it) }
         val req = Request.Builder()
             .url(url)
             .post(json.toString().toRequestBody(jsonMediaType))
@@ -150,7 +154,8 @@ class ServerClient {
         applyImmediately: Boolean,
         role: String = "both",
         cameraName: String = "",
-        createNew: Boolean = false
+        createNew: Boolean = false,
+        cameraId: String = ""
     ): CameraTestResult {
         val url = "${normalizeBaseUrl(baseUrl)}/api/cameras/build-and-test"
         val payload = JSONObject()
@@ -165,6 +170,7 @@ class ServerClient {
             .put("role", role)
             .put("camera_name", cameraName.trim())
             .put("create_new", createNew)
+            .put("camera_id", cameraId.trim())
         val req = Request.Builder()
             .url(url)
             .post(payload.toString().toRequestBody(jsonMediaType))
@@ -224,6 +230,131 @@ class ServerClient {
             .post(json.toRequestBody(jsonMediaType))
             .build()
         apiClient.newCall(req).execute().use { return it.isSuccessful }
+    }
+
+    fun setCameraArmed(baseUrl: String, camId: String, armed: Boolean): Boolean {
+        val url = "${normalizeBaseUrl(baseUrl)}/api/cameras/$camId/armed"
+        val json = JSONObject().put("armed", armed).toString()
+        val req = Request.Builder()
+            .url(url)
+            .post(json.toRequestBody(jsonMediaType))
+            .build()
+        apiClient.newCall(req).execute().use { return it.isSuccessful }
+    }
+
+    fun updateCameraMode(
+        baseUrl: String,
+        camId: String,
+        denseFlockMode: Boolean? = null,
+        pointMode: Boolean? = null,
+        roiYMin: Double? = null
+    ): Boolean {
+        val url = "${normalizeBaseUrl(baseUrl)}/api/cameras/$camId/mode"
+        val json = JSONObject()
+        denseFlockMode?.let { json.put("dense_flock_mode", it) }
+        pointMode?.let { json.put("point_mode", it) }
+        roiYMin?.let { json.put("roi_y_min", it) }
+        val req = Request.Builder()
+            .url(url)
+            .post(json.toString().toRequestBody(jsonMediaType))
+            .build()
+        apiClient.newCall(req).execute().use { return it.isSuccessful }
+    }
+
+    fun resetCameraCounts(baseUrl: String, camId: String): Boolean {
+        val url = "${normalizeBaseUrl(baseUrl)}/api/cameras/$camId/reset-counts"
+        val req = Request.Builder()
+            .url(url)
+            .post("{}".toRequestBody(jsonMediaType))
+            .build()
+        apiClient.newCall(req).execute().use { return it.isSuccessful }
+    }
+
+    fun saveCameraZones(
+        baseUrl: String,
+        camId: String,
+        gateStart: NormPoint?,
+        gateEnd: NormPoint?,
+        roiPolygon: List<NormPoint>
+    ): Boolean {
+        val base = normalizeBaseUrl(baseUrl)
+        val raw = fetchConfigRaw(base) ?: return false
+        val cfgObj = JSONObject(raw)
+        val cams = cfgObj.optJSONArray("cameras") ?: return false
+        var targetObj: JSONObject? = null
+        for (i in 0 until cams.length()) {
+            val c = cams.getJSONObject(i)
+            if (c.optString("id") == camId) {
+                targetObj = c
+                break
+            }
+        }
+        val camObj = targetObj ?: return false
+        if (gateStart != null && gateEnd != null) {
+            val gateObj = camObj.optJSONObject("gate_line") ?: JSONObject()
+            gateObj.put("enabled", true)
+            gateObj.put("start", JSONObject().put("x", gateStart.x.toDouble()).put("y", gateStart.y.toDouble()))
+            gateObj.put("end", JSONObject().put("x", gateEnd.x.toDouble()).put("y", gateEnd.y.toDouble()))
+            camObj.put("gate_line", gateObj)
+        } else {
+            val gateObj = camObj.optJSONObject("gate_line") ?: JSONObject()
+            gateObj.put("enabled", false)
+            camObj.put("gate_line", gateObj)
+        }
+        val roiArr = org.json.JSONArray()
+        for (pt in roiPolygon) {
+            roiArr.put(JSONObject().put("x", pt.x.toDouble()).put("y", pt.y.toDouble()))
+        }
+        camObj.put("roi_polygon", roiArr)
+
+        val putReq = Request.Builder()
+            .url("$base/api/cameras/$camId")
+            .put(camObj.toString().toRequestBody(jsonMediaType))
+            .build()
+        apiClient.newCall(putReq).execute().use { return it.isSuccessful }
+    }
+
+    fun countUploadedImage(baseUrl: String, bytes: ByteArray, fileName: String, useSahi: Boolean = true): OnDemandCountResult {
+        val base = normalizeBaseUrl(baseUrl)
+        val mediaType = "image/jpeg".toMediaType()
+        val body = MultipartBody.Builder()
+            .setType(MultipartBody.FORM)
+            .addFormDataPart("file", fileName, bytes.toRequestBody(mediaType))
+            .build()
+        val req = Request.Builder()
+            .url("$base/count?use_sahi=$useSahi")
+            .post(body)
+            .build()
+        countClient.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string() ?: "{}"
+            if (!resp.isSuccessful) {
+                return OnDemandCountResult(ok = false, message = "HTTP ${resp.code}")
+            }
+            val o = JSONObject(raw)
+            return OnDemandCountResult(
+                ok = o.optString("status", "ok") == "ok",
+                count = o.optInt("count", 0),
+                inferenceMs = o.optDouble("inference_ms", 0.0),
+                source = o.optString("source", ""),
+                model = o.optString("model", ""),
+                message = "العدد في الصورة: ${o.optInt("count", 0)} رأس"
+            )
+        }
+    }
+
+    fun uploadCameraMedia(baseUrl: String, camId: String?, bytes: ByteArray, fileName: String): Boolean {
+        val base = normalizeBaseUrl(baseUrl)
+        val mediaType = "application/octet-stream".toMediaType()
+        val body = MultipartBody.Builder()
+            .setType(MultipartBody.FORM)
+            .addFormDataPart("file", fileName, bytes.toRequestBody(mediaType))
+            .build()
+        val q = if (!camId.isNullOrBlank()) "?camera_id=$camId" else ""
+        val req = Request.Builder()
+            .url("$base/api/upload-video$q")
+            .post(body)
+            .build()
+        countClient.newCall(req).execute().use { return it.isSuccessful }
     }
 
     fun deleteCamera(baseUrl: String, camId: String): Boolean {
@@ -405,7 +536,11 @@ class ServerClient {
                         status = c.optString("status", "idle"),
                         videoSource = c.optString("video_source", ""),
                         armed = c.optBoolean("armed", true),
+                        pointMode = c.optBoolean("point_mode", true),
+                        denseFlockMode = c.optBoolean("dense_flock_mode", false),
                         liveSheep = c.optInt("live_sheep", 0),
+                        sheepIn = c.optInt("sheep_in", 0),
+                        sheepOut = c.optInt("sheep_out", 0),
                         intruderActive = c.optBoolean("intruder_active", false)
                     )
                 )
