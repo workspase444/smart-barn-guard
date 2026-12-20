@@ -177,6 +177,24 @@ def test_hysteresis_net_entry_no_duplicates():
     total_out = r2.new_sheep_out + r_out.new_sheep_out + r_reenter.new_sheep_out
     assert (total_in, total_out, max(0, total_in - total_out)) == (2, 1, 1)
 
+    # 4) One-way mode ignores hind-leg downward jumps & never double-counts same sheep
+    ow_cfg = AppConfig(
+        armed=False,
+        gate_line=GateLine(
+            enabled=True,
+            start=Point(x=0.1, y=0.6),
+            end=Point(x=0.9, y=0.6),
+            in_direction="right_to_left",
+            one_way=True,
+        ),
+    )
+    ow_trk = SceneTracker()
+    ow1 = ow_trk.update([Detection(18, "sheep", 0.9, (120, 320, 220, 420), 0.50, 0.72, 0.50, 0.80)], ow_cfg)
+    ow2 = ow_trk.update([Detection(18, "sheep", 0.9, (120, 200, 220, 300), 0.50, 0.52, 0.50, 0.60)], ow_cfg)
+    ow3 = ow_trk.update([Detection(18, "sheep", 0.9, (120, 220, 220, 440), 0.50, 0.72, 0.50, 0.88)], ow_cfg)
+    ow4 = ow_trk.update([Detection(18, "sheep", 0.9, (120, 200, 220, 300), 0.50, 0.52, 0.50, 0.60)], ow_cfg)
+    assert (ow1.new_sheep_in, ow2.new_sheep_in, ow3.new_sheep_out, ow4.new_sheep_in) == (0, 1, 0, 0)
+
 
 def test_gate_video_upload_and_direction_flip():
     from fastapi.testclient import TestClient
@@ -203,10 +221,19 @@ def test_gate_video_upload_and_direction_flip():
 
                 with vid_path.open("rb") as fh:
                     r_job = client.post(
-                        "/api/gate/count-video?camera_id=cam_1",
+                        "/api/gate/count-video",
+                        data={
+                            "gate_start_x": "0.15",
+                            "gate_start_y": "0.65",
+                            "gate_end_x": "0.90",
+                            "gate_end_y": "0.65",
+                            "gate_in_direction": "right_to_left",
+                            "one_way": "true",
+                        },
                         files={"file": ("gate_sample.mp4", fh.read(), "video/mp4")},
                     )
                 assert r_job.status_code == 200
+                assert r_job.json()["bind_camera"] is False
                 job_id = r_job.json()["job_id"]
 
                 for _ in range(30):

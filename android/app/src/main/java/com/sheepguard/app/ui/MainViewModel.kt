@@ -7,6 +7,7 @@ import android.app.NotificationManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.media.MediaMetadataRetriever
 import android.media.RingtoneManager
 import android.net.Uri
 import android.os.Build
@@ -116,6 +117,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _activeGateJob = MutableStateFlow<GateJobStatus?>(null)
     val activeGateJob: StateFlow<GateJobStatus?> = _activeGateJob.asStateFlow()
+
+    data class PendingGateVideo(
+        val uri: Uri,
+        val preview: Bitmap?,
+        val aspectRatio: Float
+    )
+
+    private val _pendingGateVideo = MutableStateFlow<PendingGateVideo?>(null)
+    val pendingGateVideo: StateFlow<PendingGateVideo?> = _pendingGateVideo.asStateFlow()
 
     private var webSocket: WebSocket? = null
     private var streamJob: Job? = null
@@ -566,7 +576,68 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun uploadGateVideoUri(uri: Uri, camId: String? = null) {
+    fun prepareGateVideoForLineEdit(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            var bmp: Bitmap? = null
+            var ratio = 9f / 16f
+            val retriever = MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(getApplication(), uri)
+                val raw = retriever.getFrameAtTime(200_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    ?: retriever.frameAtTime
+                if (raw != null) {
+                    val maxDim = 960
+                    bmp = if (raw.width > maxDim || raw.height > maxDim) {
+                        val sc = minOf(maxDim.toFloat() / raw.width, maxDim.toFloat() / raw.height)
+                        Bitmap.createScaledBitmap(raw, (raw.width * sc).toInt().coerceAtLeast(1), (raw.height * sc).toInt().coerceAtLeast(1), true)
+                    } else {
+                        raw
+                    }
+                    if (bmp.width > 0 && bmp.height > 0) {
+                        ratio = (bmp.width.toFloat() / bmp.height.toFloat()).coerceIn(0.45f, 2.2f)
+                    }
+                }
+            } catch (_: Exception) {
+            } finally {
+                try {
+                    retriever.release()
+                } catch (_: Exception) {
+                }
+            }
+            _pendingGateVideo.value = PendingGateVideo(uri = uri, preview = bmp, aspectRatio = ratio)
+        }
+    }
+
+    fun dismissPendingGateVideo() {
+        _pendingGateVideo.value = null
+    }
+
+    fun submitPendingGateVideo(
+        startPt: NormPoint,
+        endPt: NormPoint,
+        inDirection: String,
+        oneWay: Boolean
+    ) {
+        val pending = _pendingGateVideo.value ?: return
+        _pendingGateVideo.value = null
+        uploadGateVideoUri(
+            uri = pending.uri,
+            gateStart = startPt,
+            gateEnd = endPt,
+            inDirection = inDirection,
+            oneWay = oneWay,
+            camId = null
+        )
+    }
+
+    fun uploadGateVideoUri(
+        uri: Uri,
+        gateStart: NormPoint = NormPoint(0.10f, 0.62f),
+        gateEnd: NormPoint = NormPoint(0.95f, 0.62f),
+        inDirection: String = "right_to_left",
+        oneWay: Boolean = true,
+        camId: String? = null
+    ) {
         val base = activeBaseUrl()
         if (base.isBlank()) return
         viewModelScope.launch(Dispatchers.IO) {
@@ -575,6 +646,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     jobId = "uploading",
                     status = "running",
                     progress = 5,
+                    bindCamera = !camId.isNullOrBlank(),
                     message = "جاري رفع الفيديو لعدّ الداخلين..."
                 )
                 val pair = readUriBytesAndName(uri)
@@ -583,7 +655,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _toastMessage.value = "تعذّر قراءة ملف الفيديو"
                     return@launch
                 }
-                val job = client.uploadGateVideo(base, pair.first, pair.second, camId)
+                val job = client.uploadGateVideo(
+                    baseUrl = base,
+                    videoBytes = pair.first,
+                    fileName = pair.second,
+                    gateStart = gateStart,
+                    gateEnd = gateEnd,
+                    inDirection = inDirection,
+                    oneWay = oneWay,
+                    camId = camId
+                )
                 if (job == null || job.jobId.isBlank()) {
                     _activeGateJob.value = null
                     _toastMessage.value = "فشل إرسال الفيديو للعدّ"
@@ -640,6 +721,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     } else {
                         "اتجاه الدخول الآن: من اليمين لليسار (أو من الأسفل للأعلى)"
                     }
+                }
+            } catch (e: Exception) {
+                _toastMessage.value = "خطأ: ${e.message}"
+            }
+        }
+    }
+
+    fun toggleGateOneWay(camId: String, enabled: Boolean) {
+        val base = activeBaseUrl()
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                if (client.updateCameraMode(base, camId, gateOneWay = enabled)) {
+                    client.fetchStatus(base)?.let {
+                        _status.value = it
+                        cacheCamerasIfConfigured(base, it)
+                    }
+                    _toastMessage.value = if (enabled) "تم تفعيل الدخول باتجاه واحد فقط" else "تم تفعيل احتساب الداخل والخارج"
                 }
             } catch (e: Exception) {
                 _toastMessage.value = "خطأ: ${e.message}"

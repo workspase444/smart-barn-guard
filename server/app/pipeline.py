@@ -424,6 +424,7 @@ class CameraWorker:
                 "recording_elapsed_sec": rec_elapsed,
                 "recording_frames": self._recording_frames,
                 "gate_in_direction": c.gate_line.in_direction,
+                "gate_one_way": c.gate_line.one_way,
             }
 
     def _release_capture(self) -> None:
@@ -932,13 +933,16 @@ class MultiCameraManager:
         video_path: Path,
         cam_id: Optional[str] = None,
         delete_after: bool = True,
+        gate_line: Optional[GateLine] = None,
+        bind_camera: bool = False,
     ) -> Dict[str, Any]:
-        worker = self.get_worker(cam_id)
-        target_cam_id = worker.cam_cfg.id if worker is not None else (cam_id or "cam_1")
+        worker = self.get_worker(cam_id) if (bind_camera or cam_id) else None
+        target_cam_id = worker.cam_cfg.id if (worker is not None and bind_camera) else (cam_id or "")
         job_id = f"gate_{int(time.time() * 1000) % 1000000}"
         job: Dict[str, Any] = {
             "job_id": job_id,
             "camera_id": target_cam_id,
+            "bind_camera": bool(bind_camera),
             "status": "running",
             "progress": 0,
             "frames_done": 0,
@@ -947,6 +951,7 @@ class MultiCameraManager:
             "sheep_out": 0,
             "net_entered": 0,
             "elapsed_sec": 0.0,
+            "snapshot_filename": None,
             "message": "جاري فحص فيديو الدخول وحساب الصافي بدون Modal...",
             "error": None,
         }
@@ -956,7 +961,7 @@ class MultiCameraManager:
         self.broadcast_status()
         threading.Thread(
             target=self._run_gate_video_job,
-            args=(job_id, Path(video_path), target_cam_id, delete_after),
+            args=(job_id, Path(video_path), target_cam_id, delete_after, gate_line, bind_camera),
             name=f"GateJob-{job_id}",
             daemon=True,
         ).start()
@@ -968,6 +973,8 @@ class MultiCameraManager:
         video_path: Path,
         cam_id: str,
         delete_after: bool,
+        custom_gate_line: Optional[GateLine] = None,
+        bind_camera: bool = False,
     ) -> None:
         t_start = time.perf_counter()
         try:
@@ -989,9 +996,17 @@ class MultiCameraManager:
             step = max(1, int(round(src_fps / sample_fps)))
             est_samples = max(1, total_src // step) if total_src > 0 else 0
 
-            worker = self.get_worker(cam_id)
-            cam_cfg = worker.cam_cfg if worker is not None else CameraConfig(id=cam_id, role="gate")
-            gate_line = cam_cfg.gate_line.model_copy(update={"enabled": True})
+            worker = self.get_worker(cam_id) if (bind_camera and cam_id) else None
+            if custom_gate_line is not None:
+                gate_line = custom_gate_line.model_copy(update={"enabled": True})
+                cam_cfg = CameraConfig(id=cam_id or "standalone_video", name="فيديو الباب", role="gate", gate_line=gate_line)
+            elif worker is not None:
+                cam_cfg = worker.cam_cfg
+                gate_line = cam_cfg.gate_line.model_copy(update={"enabled": True})
+            else:
+                gate_line = GateLine(enabled=True, in_direction="right_to_left", one_way=True)
+                cam_cfg = CameraConfig(id="standalone_video", name="فيديو الباب", role="gate", gate_line=gate_line)
+
             rule_cfg = self.cfg.model_copy(
                 update={
                     "armed": False,
@@ -1051,8 +1066,9 @@ class MultiCameraManager:
             cap.release()
             net_entered = max(0, sheep_in - sheep_out)
             elapsed = round(time.perf_counter() - t_start, 1)
+            snap_name: Optional[str] = None
 
-            if worker is not None:
+            if worker is not None and bind_camera:
                 with worker._lock:
                     worker.total_in = sheep_in
                     worker.total_out = sheep_out
@@ -1070,14 +1086,29 @@ class MultiCameraManager:
                         with worker._lock:
                             worker._latest_jpeg = buf.tobytes()
                             worker._latest_jpeg_seq += 1
-                    self.notifier.save_snapshot(vis, prefix=f"gate_{worker.cam_cfg.id}")
+                    snap_name = self.notifier.save_snapshot(vis, prefix=f"gate_{worker.cam_cfg.id}")
+            elif last_frame is not None:
+                # Standalone MP4 counting: save annotated snapshot only, never alter any camera!
+                vis = last_frame.copy()
+                vh, vw = vis.shape[:2]
+                p1 = (int(gate_line.start.x * vw), int(gate_line.start.y * vh))
+                p2 = (int(gate_line.end.x * vw), int(gate_line.end.y * vh))
+                cv2.line(vis, p1, p2, (0, 225, 255), 3)
+                if vw > 960:
+                    vis = cv2.resize(vis, (960, int(vh * (960.0 / vw))), interpolation=cv2.INTER_AREA)
+                snap_name = self.notifier.save_snapshot(vis, prefix="gate_vid")
 
-            msg = f"اكتمل عدّ دخول الباب: دخل {net_entered} خروف (دخل {sheep_in} • خرج {sheep_out})"
+            msg = (
+                f"اكتمل عدّ دخول الباب: دخل {net_entered} خروف (دخل {sheep_in} • خرج {sheep_out})"
+                if not gate_line.one_way
+                else f"اكتمل عدّ فيديو الدخول (اتجاه واحد): دخل {net_entered} خروف"
+            )
             self.db.add_event(
                 "sheep_in",
                 msg,
-                metadata={"net_entered": net_entered, "sheep_in": sheep_in, "sheep_out": sheep_out, "elapsed_sec": elapsed},
-                camera_id=cam_id,
+                snapshot_filename=snap_name,
+                metadata={"net_entered": net_entered, "sheep_in": sheep_in, "sheep_out": sheep_out, "elapsed_sec": elapsed, "bind_camera": bind_camera},
+                camera_id=cam_id if (bind_camera and cam_id) else "video_file",
             )
             with self._lock:
                 self._gate_jobs[job_id].update(
@@ -1090,6 +1121,7 @@ class MultiCameraManager:
                         "sheep_out": sheep_out,
                         "net_entered": net_entered,
                         "elapsed_sec": elapsed,
+                        "snapshot_filename": snap_name,
                         "message": msg,
                     }
                 )

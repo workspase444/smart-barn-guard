@@ -360,6 +360,7 @@ fun SimpleHomeTab(
     val gateRecActive by vm.gateRecordingActive.collectAsState()
     val gateRecSec by vm.gateRecordingSeconds.collectAsState()
     val gateJob by vm.activeGateJob.collectAsState()
+    val pendingGateVid by vm.pendingGateVideo.collectAsState()
     val isRecording = gateRecActive || status.recordingActive
     val isGateJobRunning = gateJob?.status == "running"
 
@@ -376,16 +377,14 @@ fun SimpleHomeTab(
     }
     val videoPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) {
-            val gateCam = status.cameras.firstOrNull { it.role != "thief" && it.role != "off" }?.id ?: "cam_1"
-            vm.uploadGateVideoUri(uri, camId = gateCam)
+            vm.prepareGateVideoForLineEdit(uri)
         }
     }
     var pendingVideoUri by remember { mutableStateOf<android.net.Uri?>(null) }
     val captureVideoLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CaptureVideo()) { ok ->
         val uri = pendingVideoUri
         if (ok && uri != null) {
-            val gateCam = status.cameras.firstOrNull { it.role != "thief" && it.role != "off" }?.id ?: "cam_1"
-            vm.uploadGateVideoUri(uri, camId = gateCam)
+            vm.prepareGateVideoForLineEdit(uri)
         }
     }
 
@@ -559,6 +558,23 @@ fun SimpleHomeTab(
                     Icon(Icons.Rounded.PhotoCamera, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(5.dp))
                     Text(if (hasCountingSource) "عدّ لقطة القطيع" else "عدّ من صورة", fontSize = 12.sp, color = TextMuted)
+                }
+            }
+
+            if (gateJob != null && gateJob?.status == "done" && gateJob?.bindCamera == false) {
+                Surface(
+                    color = Color(0xFF0A2E1A),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, PrimaryGreen.copy(alpha = 0.6f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "${gateJob!!.message} (مستقل عن الكاميرات)",
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color(0xFF86EFAC)
+                    )
                 }
             }
 
@@ -790,6 +806,161 @@ fun SimpleHomeTab(
             }
         }
     }
+
+    pendingGateVid?.let { pending ->
+        GateVideoLineDialog(pending = pending, vm = vm)
+    }
+}
+
+@Composable
+private fun GateVideoLineDialog(
+    pending: MainViewModel.PendingGateVideo,
+    vm: MainViewModel
+) {
+    val haptic = LocalHapticFeedback.current
+    var startPt by remember(pending.uri) { mutableStateOf(NormPoint(0.10f, 0.62f)) }
+    var endPt by remember(pending.uri) { mutableStateOf(NormPoint(0.95f, 0.62f)) }
+    var tapStage by remember(pending.uri) { mutableIntStateOf(0) }
+    var inDirection by remember(pending.uri) { mutableStateOf("right_to_left") }
+    var oneWay by remember(pending.uri) { mutableStateOf(true) }
+    var boxSize by remember { mutableStateOf(IntSize(1, 1)) }
+
+    Dialog(onDismissRequest = { vm.dismissPendingGateVideo() }) {
+        SimpleCard(containerColor = CardBg, borderColor = PrimarySky) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text("تعديل خط الدخول للفيديو", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = TextMain)
+                Text(
+                    "انقر نقطتين على الصورة لتحديد خط الباب، أو حرّك شريط الارتفاع بالأسفل. لن يرتبط الفيديو بأي كاميرا.",
+                    fontSize = 12.sp,
+                    color = TextMuted
+                )
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 320.dp)
+                        .aspectRatio(pending.aspectRatio)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color.Black)
+                        .onSizeChanged { boxSize = it }
+                        .pointerInput(boxSize) {
+                            detectTapGestures { offset ->
+                                if (boxSize.width <= 1 || boxSize.height <= 1) return@detectTapGestures
+                                val nx = (offset.x / boxSize.width.toFloat()).coerceIn(0.02f, 0.98f)
+                                val ny = (offset.y / boxSize.height.toFloat()).coerceIn(0.05f, 0.95f)
+                                val pt = NormPoint(nx, ny)
+                                if (tapStage == 0) {
+                                    startPt = pt
+                                    endPt = NormPoint(if (nx < 0.5f) 0.95f else 0.05f, ny)
+                                    tapStage = 1
+                                } else {
+                                    endPt = pt
+                                    tapStage = 0
+                                }
+                            }
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    pending.preview?.let { bmp ->
+                        Image(
+                            bitmap = bmp.asImageBitmap(),
+                            contentDescription = "معاينة الفيديو",
+                            modifier = Modifier.fillMaxSize(),
+                            contentScale = ContentScale.FillBounds
+                        )
+                    }
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val w = size.width
+                        val h = size.height
+                        val p1 = Offset(startPt.x * w, startPt.y * h)
+                        val p2 = Offset(endPt.x * w, endPt.y * h)
+                        drawLine(Color(0xFFFACC15), start = p1, end = p2, strokeWidth = 4.dp.toPx())
+                        drawCircle(Color(0xFFFACC15), radius = 7.dp.toPx(), center = p1)
+                        drawCircle(Color(0xFFFACC15), radius = 7.dp.toPx(), center = p2)
+                        val mx = (p1.x + p2.x) * 0.5f
+                        val my = (p1.y + p2.y) * 0.5f
+                        val isVertical = kotlin.math.abs(p2.y - p1.y) >= kotlin.math.abs(p2.x - p1.x)
+                        val sign = if (inDirection == "left_to_right") 1f else -1f
+                        val tip = if (isVertical) Offset(mx + sign * 26.dp.toPx(), my) else Offset(mx, my + sign * 26.dp.toPx())
+                        drawLine(PrimaryGreen, start = Offset(mx, my), end = tip, strokeWidth = 4.dp.toPx())
+                        drawCircle(PrimaryGreen, radius = 5.dp.toPx(), center = tip)
+                    }
+                }
+
+                val midY = ((startPt.y + endPt.y) * 0.5f).coerceIn(0.15f, 0.90f)
+                Text("مكان الخط عمودياً: ${(midY * 100).roundToInt()}%", fontSize = 12.sp, color = PrimarySky)
+                Slider(
+                    value = midY,
+                    onValueChange = { y ->
+                        startPt = NormPoint(0.10f, y)
+                        endPt = NormPoint(0.95f, y)
+                        tapStage = 0
+                    },
+                    valueRange = 0.15f..0.90f
+                )
+
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            inDirection = if (inDirection == "right_to_left") "left_to_right" else "right_to_left"
+                        },
+                        modifier = Modifier.weight(1f).defaultMinSize(minHeight = 44.dp)
+                    ) {
+                        Icon(Icons.Rounded.SwapHoriz, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("عكس الاتجاه", fontSize = 12.sp)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            startPt = NormPoint(0.10f, 0.62f)
+                            endPt = NormPoint(0.95f, 0.62f)
+                            inDirection = "right_to_left"
+                            tapStage = 0
+                        },
+                        modifier = Modifier.weight(0.8f).defaultMinSize(minHeight = 44.dp)
+                    ) {
+                        Text("افتراضي", fontSize = 12.sp)
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("دخول فقط (اتجاه واحد)", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = TextMain)
+                        Text("يمنع نقصان العدّ عند تردد الغنم أو انكشاف أرجلها", fontSize = 11.sp, color = TextMuted)
+                    }
+                    Switch(checked = oneWay, onCheckedChange = { oneWay = it })
+                }
+
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedButton(
+                        onClick = { vm.dismissPendingGateVideo() },
+                        modifier = Modifier.weight(0.7f).defaultMinSize(minHeight = 48.dp)
+                    ) {
+                        Text("إلغاء")
+                    }
+                    Button(
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            vm.submitPendingGateVideo(startPt, endPt, inDirection, oneWay)
+                        },
+                        modifier = Modifier.weight(1.3f).defaultMinSize(minHeight = 48.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = PrimaryGreen)
+                    ) {
+                        Text("ابدأ حساب الداخلين", fontWeight = FontWeight.Bold, color = Color(0xFF052E16))
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable
@@ -1012,6 +1183,18 @@ fun SimpleLiveTab(vm: MainViewModel, status: ServerStatus, counting: Boolean) {
                             if (curDir == "left_to_right") "اتجاه الدخول: يسار ➔ يمين (اضغط للعكس)"
                             else "اتجاه الدخول: يمين ➔ يسار (اضغط للعكس)",
                             fontSize = 12.sp
+                        )
+                    }
+                    val curOneWay = activeCam?.gateOneWay ?: status.gateOneWay
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("دخول فقط (اتجاه واحد)", fontSize = 13.sp, color = TextMain)
+                        Switch(
+                            checked = curOneWay,
+                            onCheckedChange = { vm.toggleGateOneWay(targetId, it) }
                         )
                     }
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {

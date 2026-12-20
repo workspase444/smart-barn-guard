@@ -26,6 +26,9 @@ class TrackedObject:
     vx_norm: float = 0.0
     vy_norm: float = 0.0
     confirmed_side: Optional[int] = None
+    has_entered: bool = False
+    prev_gate_y_norm: Optional[float] = None
+    gate_y_norm: Optional[float] = None
     last_seen: float = field(default_factory=time.time)
     missed_frames: int = 0
     intrusion_frames: int = 0
@@ -225,6 +228,7 @@ class SceneTracker:
             trk = self._tracks[tid]
             trk.prev_cx_norm = trk.cx_norm
             trk.prev_cy_norm = trk.cy_norm
+            trk.prev_gate_y_norm = trk.gate_y_norm
             step_frames = max(1, trk.missed_frames + 1)
             inst_vx = (det.cx_norm - trk.cx_norm) / step_frames
             inst_vy = (det.cy_norm - trk.cy_norm) / step_frames
@@ -235,6 +239,7 @@ class SceneTracker:
             trk.cy_norm = det.cy_norm
             trk.foot_x_norm = det.foot_x_norm
             trk.foot_y_norm = det.foot_y_norm
+            trk.gate_y_norm = max(0.0, det.cy_norm - 0.44 * max(0.0, det.foot_y_norm - det.cy_norm))
             trk.confidence = det.confidence
             trk.last_seen = now
             trk.missed_frames = 0
@@ -264,6 +269,7 @@ class SceneTracker:
                 cy_norm=det.cy_norm,
                 foot_x_norm=det.foot_x_norm,
                 foot_y_norm=det.foot_y_norm,
+                gate_y_norm=max(0.0, det.cy_norm - 0.44 * max(0.0, det.foot_y_norm - det.cy_norm)),
                 confidence=det.confidence,
                 last_seen=now,
             )
@@ -276,24 +282,26 @@ class SceneTracker:
         sorted_hist = sorted(self._sheep_count_history)
         live_sheep_smoothed = sorted_hist[len(sorted_hist) // 2]
 
-        # 2. Hysteresis gate-line crossing for sheep (handles IN <-> OUT cleanly without jitter double-counts)
+        # 2. Hysteresis gate-line crossing for sheep using upper-shoulder anchor on horizontal gates
         new_in = 0
         new_out = 0
         if cfg.gate_line.enabled:
             a = (cfg.gate_line.start.x, cfg.gate_line.start.y)
             b = (cfg.gate_line.end.x, cfg.gate_line.end.y)
+            is_horizontal_gate = abs(b[0] - a[0]) >= abs(b[1] - a[1])
             for trk in active_tracks:
                 if trk.label != "sheep":
                     continue
-                side = _gate_side((trk.cx_norm, trk.cy_norm), a, b, deadband=0.025)
+                cur_y = trk.gate_y_norm if (is_horizontal_gate and trk.gate_y_norm is not None) else trk.cy_norm
+                prev_y = trk.prev_gate_y_norm if (is_horizontal_gate and trk.prev_gate_y_norm is not None) else trk.prev_cy_norm
+                side = _gate_side((trk.cx_norm, cur_y), a, b, deadband=0.025)
                 direction: Optional[int] = None
                 if side is not None:
                     if trk.confirmed_side is None:
-                        # Initialize side from previous position if already crossed in first 2 frames
-                        if trk.prev_cx_norm is not None and trk.prev_cy_norm is not None:
+                        if trk.prev_cx_norm is not None and prev_y is not None:
                             prev_cross = _segments_cross(
-                                (trk.prev_cx_norm, trk.prev_cy_norm),
-                                (trk.cx_norm, trk.cy_norm),
+                                (trk.prev_cx_norm, prev_y),
+                                (trk.cx_norm, cur_y),
                                 a,
                                 b,
                             )
@@ -311,8 +319,10 @@ class SceneTracker:
                         or (direction == -1 and cfg.gate_line.in_direction == "right_to_left")
                     )
                     if is_in:
-                        new_in += 1
-                    else:
+                        if not (cfg.gate_line.one_way and trk.has_entered):
+                            new_in += 1
+                            trk.has_entered = True
+                    elif not cfg.gate_line.one_way:
                         new_out += 1
 
         # 3. Intruder detection (person inside ROI polygon when armed)

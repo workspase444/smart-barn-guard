@@ -249,7 +249,8 @@ class ServerClient {
         denseFlockMode: Boolean? = null,
         pointMode: Boolean? = null,
         roiYMin: Double? = null,
-        gateInDirection: String? = null
+        gateInDirection: String? = null,
+        gateOneWay: Boolean? = null
     ): Boolean {
         val url = "${normalizeBaseUrl(baseUrl)}/api/cameras/$camId/mode"
         val json = JSONObject()
@@ -257,6 +258,7 @@ class ServerClient {
         pointMode?.let { json.put("point_mode", it) }
         roiYMin?.let { json.put("roi_y_min", it) }
         gateInDirection?.let { json.put("gate_in_direction", it) }
+        gateOneWay?.let { json.put("gate_one_way", it) }
         val req = Request.Builder()
             .url(url)
             .post(json.toString().toRequestBody(jsonMediaType))
@@ -288,14 +290,30 @@ class ServerClient {
         }
     }
 
-    fun uploadGateVideo(baseUrl: String, videoBytes: ByteArray, fileName: String, camId: String? = null): GateJobStatus? {
-        val base = normalizeBaseUrl(baseUrl)
-        val url = if (!camId.isNullOrBlank()) "$base/api/gate/count-video?camera_id=$camId" else "$base/api/gate/count-video"
-        val body = MultipartBody.Builder()
+    fun uploadGateVideo(
+        baseUrl: String,
+        videoBytes: ByteArray,
+        fileName: String,
+        gateStart: NormPoint = NormPoint(0.10f, 0.62f),
+        gateEnd: NormPoint = NormPoint(0.95f, 0.62f),
+        inDirection: String = "right_to_left",
+        oneWay: Boolean = true,
+        camId: String? = null
+    ): GateJobStatus? {
+        val url = "${normalizeBaseUrl(baseUrl)}/api/gate/count-video"
+        val builder = MultipartBody.Builder()
             .setType(MultipartBody.FORM)
             .addFormDataPart("file", fileName, videoBytes.toRequestBody("video/mp4".toMediaType()))
-            .build()
-        val req = Request.Builder().url(url).post(body).build()
+            .addFormDataPart("gate_start_x", gateStart.x.toString())
+            .addFormDataPart("gate_start_y", gateStart.y.toString())
+            .addFormDataPart("gate_end_x", gateEnd.x.toString())
+            .addFormDataPart("gate_end_y", gateEnd.y.toString())
+            .addFormDataPart("gate_in_direction", inDirection)
+            .addFormDataPart("one_way", oneWay.toString())
+        if (!camId.isNullOrBlank()) {
+            builder.addFormDataPart("camera_id", camId)
+        }
+        val req = Request.Builder().url(url).post(builder.build()).build()
         countClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) return null
             val raw = resp.body?.string() ?: return null
@@ -322,6 +340,8 @@ class ServerClient {
             sheepOut = o.optInt("sheep_out", 0),
             netEntered = o.optInt("net_entered", 0),
             elapsedSec = o.optDouble("elapsed_sec", 0.0),
+            bindCamera = o.optBoolean("bind_camera", false),
+            snapshotFilename = if (o.isNull("snapshot_filename")) null else o.optString("snapshot_filename").ifBlank { null },
             message = o.optString("message", "")
         )
     }
@@ -616,7 +636,8 @@ class ServerClient {
                         intruderActive = c.optBoolean("intruder_active", false),
                         recordingActive = c.optBoolean("recording_active", false),
                         recordingElapsedSec = c.optDouble("recording_elapsed_sec", 0.0),
-                        gateInDirection = c.optString("gate_in_direction", "left_to_right")
+                        gateInDirection = c.optString("gate_in_direction", "left_to_right"),
+                        gateOneWay = c.optBoolean("gate_one_way", false)
                     )
                 )
             }
@@ -645,6 +666,7 @@ class ServerClient {
             recordingActive = obj.optBoolean("recording_active", false),
             recordingElapsedSec = obj.optDouble("recording_elapsed_sec", 0.0),
             gateInDirection = obj.optString("gate_in_direction", "left_to_right"),
+            gateOneWay = obj.optBoolean("gate_one_way", false),
             activeGateJob = activeJob,
             cameras = cams
         )

@@ -49,6 +49,7 @@ class GateLine(BaseModel):
     start: Point = Field(default_factory=lambda: Point(x=0.5, y=0.15))
     end: Point = Field(default_factory=lambda: Point(x=0.5, y=0.85))
     in_direction: str = "left_to_right"
+    one_way: bool = False
 
 
 class CameraConfig(BaseModel):

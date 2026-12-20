@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 import httpx
-from fastapi import FastAPI, File, HTTPException, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -22,7 +22,9 @@ from .config import (
     BASE_DIR,
     CameraConfig,
     DATA_DIR,
+    GateLine,
     MODELS_DIR,
+    Point,
     SNAPSHOTS_DIR,
     ensure_dirs,
     load_config,
@@ -74,6 +76,7 @@ class ModeUpdate(BaseModel):
     roi_y_min: Optional[float] = None
     role: Optional[str] = None
     gate_in_direction: Optional[str] = None
+    gate_one_way: Optional[bool] = None
 
 
 class CreateCameraRequest(BaseModel):
@@ -279,10 +282,14 @@ def set_camera_mode(cam_id: str, payload: ModeUpdate):
         cu["roi_y_min"] = max(0.0, min(0.8, payload.roi_y_min))
     if payload.role is not None:
         cu["role"] = payload.role
-    if payload.gate_in_direction in ("left_to_right", "right_to_left"):
-        cu["gate_line"] = w.cam_cfg.gate_line.model_copy(
-            update={"enabled": True, "in_direction": payload.gate_in_direction}
-        )
+    if payload.gate_in_direction in ("left_to_right", "right_to_left") or payload.gate_one_way is not None:
+        gl = cu.get("gate_line", w.cam_cfg.gate_line)
+        gl_updates: Dict[str, Any] = {"enabled": True}
+        if payload.gate_in_direction in ("left_to_right", "right_to_left"):
+            gl_updates["in_direction"] = payload.gate_in_direction
+        if payload.gate_one_way is not None:
+            gl_updates["one_way"] = bool(payload.gate_one_way)
+        cu["gate_line"] = gl.model_copy(update=gl_updates)
     if cu:
         manager.update_camera(cam_id, w.cam_cfg.model_copy(update=cu))
     return {"ok": True, "camera": w.get_status()}
@@ -417,19 +424,42 @@ def stop_camera_recording(cam_id: str):
     rec_path = w.stop_recording()
     if rec_path is None:
         raise HTTPException(status_code=400, detail="لم يتم التقاط إطارات كافية أثناء التسجيل")
-    job = manager.start_gate_video_job(rec_path, cam_id=w.cam_cfg.id, delete_after=True)
+    job = manager.start_gate_video_job(rec_path, cam_id=w.cam_cfg.id, delete_after=True, bind_camera=True)
     return {"ok": True, **job}
 
 
 @app.post("/api/gate/count-video")
-def upload_and_count_gate_video(file: UploadFile = File(...), camera_id: Optional[str] = None):
+def upload_and_count_gate_video(
+    file: UploadFile = File(...),
+    camera_id: Optional[str] = Form(None),
+    gate_start_x: float = Form(0.10),
+    gate_start_y: float = Form(0.62),
+    gate_end_x: float = Form(0.95),
+    gate_end_y: float = Form(0.62),
+    gate_in_direction: str = Form("right_to_left"),
+    one_way: bool = Form(True),
+):
     videos_dir = DATA_DIR / "videos"
     videos_dir.mkdir(parents=True, exist_ok=True)
     suffix = Path(file.filename or "gate_entry.mp4").suffix or ".mp4"
     dest = videos_dir / f"gate_upload_{int(time.time() * 1000) % 1000000}{suffix}"
     with dest.open("wb") as f:
         shutil.copyfileobj(file.file, f)
-    job = manager.start_gate_video_job(dest, cam_id=camera_id, delete_after=True)
+    in_dir = gate_in_direction if gate_in_direction in ("left_to_right", "right_to_left") else "right_to_left"
+    custom_line = GateLine(
+        enabled=True,
+        start=Point(x=max(0.0, min(1.0, gate_start_x)), y=max(0.0, min(1.0, gate_start_y))),
+        end=Point(x=max(0.0, min(1.0, gate_end_x)), y=max(0.0, min(1.0, gate_end_y))),
+        in_direction=in_dir,
+        one_way=bool(one_way),
+    )
+    job = manager.start_gate_video_job(
+        dest,
+        cam_id=camera_id if camera_id else None,
+        delete_after=True,
+        gate_line=custom_line,
+        bind_camera=False,
+    )
     return {"ok": True, **job}
 
 

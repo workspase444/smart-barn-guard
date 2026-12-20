@@ -13,6 +13,8 @@ data class GateJobStatus(
     val sheepOut: Int = 0,
     val netEntered: Int = 0,
     val elapsedSec: Double = 0.0,
+    val bindCamera: Boolean = false,
+    val snapshotFilename: String? = null,
     val message: String = ""
 )
 
@@ -31,7 +33,8 @@ data class CameraInfo(
     val intruderActive: Boolean = false,
     val recordingActive: Boolean = false,
     val recordingElapsedSec: Double = 0.0,
-    val gateInDirection: String = "left_to_right"
+    val gateInDirection: String = "left_to_right",
+    val gateOneWay: Boolean = false
 )
 
 data class OnDemandCountResult(
@@ -65,6 +68,7 @@ data class ServerStatus(
     val recordingActive: Boolean = false,
     val recordingElapsedSec: Double = 0.0,
     val gateInDirection: String = "left_to_right",
+    val gateOneWay: Boolean = false,
     val activeGateJob: GateJobStatus? = null,
     val cameras: List<CameraInfo> = emptyList()
 )
