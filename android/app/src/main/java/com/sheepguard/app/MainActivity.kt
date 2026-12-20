@@ -14,6 +14,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateIntAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -41,11 +42,19 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -154,14 +163,29 @@ private fun SimpleCard(
 @Composable
 fun SheepGuardApp(vm: MainViewModel) {
     val ctx = LocalContext.current
+    val haptic = LocalHapticFeedback.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val status by vm.status.collectAsState()
     val connected by vm.connected.collectAsState()
     val mode by vm.mode.collectAsState()
     val events by vm.events.collectAsState()
     val toastMsg by vm.toastMessage.collectAsState()
     val counting by vm.countingOnDemand.collectAsState()
+    val lastSyncTimeText by vm.lastSyncTimeText.collectAsState()
 
     var selectedTab by remember { mutableIntStateOf(0) }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                vm.refreshNow()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
 
     val notifLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -215,15 +239,18 @@ fun SheepGuardApp(vm: MainViewModel) {
                                 color = TextMain,
                                 maxLines = 1
                             )
+                            val connText = if (connected) {
+                                val base = if (mode == ConnectionMode.LOCAL) "متصل بالبيت (Wi-Fi)" else "متصل بالإنترنت"
+                                if (lastSyncTimeText.isNotEmpty()) "$base • محدث $lastSyncTimeText" else base
+                            } else {
+                                "جاري الاتصال..."
+                            }
                             Text(
-                                text = if (connected) {
-                                    if (mode == ConnectionMode.LOCAL) "متصل بالبيت (Wi-Fi)" else "متصل بالإنترنت"
-                                } else {
-                                    "جاري الاتصال..."
-                                },
+                                text = connText,
                                 fontSize = 12.sp,
                                 color = if (connected) Color(0xFF86EFAC) else Color(0xFFFDE68A),
-                                maxLines = 1
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
@@ -231,6 +258,7 @@ fun SheepGuardApp(vm: MainViewModel) {
                 actions = {
                     FilledTonalButton(
                         onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             val next = if (mode == ConnectionMode.LOCAL) ConnectionMode.REMOTE else ConnectionMode.LOCAL
                             vm.switchMode(next)
                         },
@@ -324,6 +352,12 @@ fun SimpleHomeTab(
     onGoToLive: (String?) -> Unit,
     onGoToCameras: () -> Unit
 ) {
+    val haptic = LocalHapticFeedback.current
+    val animatedCount by animateIntAsState(
+        targetValue = status.liveSheep,
+        animationSpec = tween(350),
+        label = "homeSheepCount"
+    )
     val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) {
             val countCam = status.cameras.firstOrNull { it.role != "thief" && it.role != "off" }?.id ?: "cam_1"
@@ -373,10 +407,11 @@ fun SimpleHomeTab(
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text("عدد الغنم الآن", fontSize = 14.sp, color = TextMuted)
                     Text(
-                        "${status.liveSheep} خروف",
+                        "$animatedCount خروف",
                         fontSize = 38.sp,
                         fontWeight = FontWeight.ExtraBold,
-                        color = PrimarySky
+                        color = PrimarySky,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
                     )
                 }
                 FilledTonalIconButton(
@@ -397,8 +432,20 @@ fun SimpleHomeTab(
                 color = TextMuted
             )
 
+            AnimatedVisibility(visible = counting) {
+                LinearProgressIndicator(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(5.dp)
+                        .clip(RoundedCornerShape(4.dp)),
+                    color = PrimaryGreen,
+                    trackColor = CardBg
+                )
+            }
+
             Button(
                 onClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                     if (hasCountingSource) {
                         vm.triggerOnDemandCount(null, true)
                     } else {
@@ -503,7 +550,10 @@ fun SimpleHomeTab(
             }
 
             OutlinedButton(
-                onClick = { vm.toggleArmed() },
+                onClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    vm.toggleArmed()
+                },
                 modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 48.dp),
                 shape = RoundedCornerShape(14.dp),
                 border = BorderStroke(1.dp, if (status.armed) AlertRed.copy(alpha = 0.6f) else PrimaryGreen),
@@ -679,6 +729,7 @@ fun SimpleHomeTab(
 
 @Composable
 fun SimpleLiveTab(vm: MainViewModel, status: ServerStatus, counting: Boolean) {
+    val haptic = LocalHapticFeedback.current
     val frame by vm.liveFrame.collectAsState()
     val err by vm.streamError.collectAsState()
     val selectedCamId by vm.selectedCamId.collectAsState()
@@ -726,13 +777,27 @@ fun SimpleLiveTab(vm: MainViewModel, status: ServerStatus, counting: Boolean) {
                 )
             }
             Button(
-                onClick = { vm.triggerOnDemandCount(targetId, true) },
+                onClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    vm.triggerOnDemandCount(targetId, true)
+                },
                 enabled = !counting,
                 modifier = Modifier.defaultMinSize(minHeight = 46.dp),
                 shape = RoundedCornerShape(12.dp)
             ) {
                 Text(if (counting) "جاري العدّ..." else "احسب الغنم", fontWeight = FontWeight.Bold)
             }
+        }
+
+        AnimatedVisibility(visible = counting) {
+            LinearProgressIndicator(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(5.dp)
+                    .clip(RoundedCornerShape(4.dp)),
+                color = PrimaryGreen,
+                trackColor = CardBg
+            )
         }
 
         // Clean 4:3 Live Video Box
@@ -1002,12 +1067,14 @@ fun SimpleCamerasWizardTab(
     status: ServerStatus,
     onDoneGoLive: () -> Unit
 ) {
+    val haptic = LocalHapticFeedback.current
     val presets by vm.cameraPresets.collectAsState()
     val testResult by vm.cameraTestResult.collectAsState()
     val isTesting by vm.testingCamera.collectAsState()
     val localSaved by vm.localUrl.collectAsState()
     val remoteSaved by vm.remoteUrl.collectAsState()
     val modeSaved by vm.mode.collectAsState()
+    val autoRefresh by vm.autoRefreshEnabled.collectAsState()
 
     // Guided 3-step Wizard State (max 1-2 inputs per step!)
     var wizardStep by remember { mutableIntStateOf(1) }
@@ -1260,6 +1327,7 @@ fun SimpleCamerasWizardTab(
                         }
                         Button(
                             onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                 vm.testAndConnectCamera(
                                     brand = chosenBrandId,
                                     ip = camIp,
@@ -1474,6 +1542,23 @@ fun SimpleCamerasWizardTab(
                     ) {
                         Text("تشغيل الرابط اليدوي")
                     }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("تحديث تلقائي كل 10 ثوانٍ", fontSize = 13.sp, color = TextMain)
+                            Text("يبقي عدد الغنم والإنذارات محدثة تلقائياً", fontSize = 11.sp, color = TextMuted)
+                        }
+                        Switch(
+                            checked = autoRefresh,
+                            onCheckedChange = { vm.toggleAutoRefresh(it) }
+                        )
+                    }
+
+                    HorizontalDivider(color = BorderSoft)
 
                     Text("تجاهل أعلى الصورة (السماء): ${(roiSlider * 100).roundToInt()}%", fontSize = 12.sp, color = TextMuted)
                     Slider(

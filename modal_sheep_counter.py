@@ -128,6 +128,45 @@ class SheepCounterService:
         except Exception:
             self.sahi_rtdetr = None
 
+    def _predict_native_region(
+        self,
+        native_model,
+        crop_bgr,
+        imgsz: int,
+        conf: float,
+        ox: int,
+        oy: int,
+        full_w: int,
+        full_h: int,
+    ) -> List[Dict[str, Any]]:
+        results = native_model.predict(
+            source=crop_bgr,
+            conf=conf,
+            iou=0.55,
+            imgsz=imgsz,
+            classes=[SHEEP_CLASS_ID],
+            device=0 if self.use_cuda else "cpu",
+            half=self.use_cuda,
+            verbose=False,
+        )
+        out: List[Dict[str, Any]] = []
+        if results and results[0].boxes is not None:
+            for b in results[0].boxes:
+                cid = int(b.cls.item())
+                if cid != SHEEP_CLASS_ID:
+                    continue
+                score = float(b.conf.item())
+                if score < conf:
+                    continue
+                x1, y1, x2, y2 = [int(round(v)) for v in b.xyxy[0].tolist()]
+                nx1 = max(0, min(full_w - 1, x1 + ox))
+                ny1 = max(0, min(full_h - 1, y1 + oy))
+                nx2 = max(0, min(full_w - 1, x2 + ox))
+                ny2 = max(0, min(full_h - 1, y2 + oy))
+                if nx2 > nx1 and ny2 > ny1:
+                    out.append({"x1": nx1, "y1": ny1, "x2": nx2, "y2": ny2, "conf": round(score, 4)})
+        return out
+
     def _run_inference(
         self,
         img_bgr,
@@ -138,76 +177,43 @@ class SheepCounterService:
         overlap: float,
     ) -> Dict[str, Any]:
         import cv2
-        from sahi.predict import get_sliced_prediction
+        import numpy as np
 
         t0 = time.perf_counter()
         proc_bgr = _enhance_night_bgr(img_bgr)
         h, w = proc_bgr.shape[:2]
-        img_rgb = cv2.cvtColor(proc_bgr, cv2.COLOR_BGR2RGB)
 
-        boxes: List[Dict[str, Any]] = []
         used_model = model_name
+        native = self.rtdetr_native if model_name == "rtdetr-l" else self.yolo_native
+        candidates: List[Dict[str, Any]] = []
 
+        # Full-frame high-res pass
+        candidates.extend(self._predict_native_region(native, proc_bgr, 960, conf, 0, 0, w, h))
+
+        # 4x2 overlapping SAHI tile pass (identical to local HighAccuracyGpuDetector)
         if use_sahi:
-            sahi_model = None
-            if model_name == "rtdetr-l" and self.sahi_rtdetr is not None:
-                sahi_model = self.sahi_rtdetr
-            else:
-                sahi_model = self.sahi_yolo
-                if model_name == "rtdetr-l" and self.sahi_rtdetr is None:
-                    used_model = "yolo11m"
+            cols, rows = 4, 2
+            tile_w = min(w, max(64, int(w / cols * 1.25)))
+            tile_h = min(h, max(64, int(h / rows * 1.25)))
+            x_steps = [int(i * (w - tile_w) / (cols - 1)) for i in range(cols)]
+            y_steps = [int(j * (h - tile_h) / (rows - 1)) for j in range(rows)]
+            for yt in y_steps:
+                for xt in x_steps:
+                    tile = proc_bgr[yt : min(h, yt + tile_h), xt : min(w, xt + tile_w)]
+                    candidates.extend(
+                        self._predict_native_region(native, tile, 640, conf, xt, yt, w, h)
+                    )
 
-            sahi_model.confidence_threshold = conf
-            slice_wh = max(320, min(1280, int(slice_size)))
-            result = get_sliced_prediction(
-                img_rgb,
-                sahi_model,
-                slice_height=min(slice_wh, h),
-                slice_width=min(slice_wh, w),
-                overlap_height_ratio=overlap,
-                overlap_width_ratio=overlap,
-                postprocess_type="NMM",
-                postprocess_match_metric="IOS",
-                postprocess_match_threshold=0.5,
-                verbose=0,
-            )
-            for pred in result.object_prediction_list:
-                cat = pred.category
-                if not _is_sheep(getattr(cat, "id", None), getattr(cat, "name", None)):
-                    continue
-                score = float(pred.score.value)
-                if score < conf:
-                    continue
-                x1, y1, x2, y2 = [int(round(v)) for v in pred.bbox.to_xyxy()]
-                x1, y1 = max(0, x1), max(0, y1)
-                x2, y2 = min(w - 1, x2), min(h - 1, y2)
-                if x2 > x1 and y2 > y1:
-                    boxes.append({"x1": x1, "y1": y1, "x2": x2, "y2": y2, "conf": round(score, 4)})
-        else:
-            native = self.rtdetr_native if model_name == "rtdetr-l" else self.yolo_native
-            results = native.predict(
-                source=proc_bgr,
-                conf=conf,
-                iou=0.55,
-                imgsz=960,
-                classes=[SHEEP_CLASS_ID],
-                device=0 if self.use_cuda else "cpu",
-                half=self.use_cuda,
-                verbose=False,
-            )
-            if results and results[0].boxes is not None:
-                for b in results[0].boxes:
-                    cid = int(b.cls.item())
-                    if cid != SHEEP_CLASS_ID:
-                        continue
-                    score = float(b.conf.item())
-                    x1, y1, x2, y2 = [int(round(v)) for v in b.xyxy[0].tolist()]
-                    x1, y1 = max(0, x1), max(0, y1)
-                    x2, y2 = min(w - 1, x2), min(h - 1, y2)
-                    if x2 > x1 and y2 > y1:
-                        boxes.append({"x1": x1, "y1": y1, "x2": x2, "y2": y2, "conf": round(score, 4)})
-
-        boxes = _filter_nested_boxes(boxes)
+        # Class-aware NMS + containment filter
+        boxes: List[Dict[str, Any]] = []
+        if candidates:
+            nms_boxes = [[c["x1"], c["y1"], c["x2"] - c["x1"], c["y2"] - c["y1"]] for c in candidates]
+            scores = [c["conf"] for c in candidates]
+            keep = cv2.dnn.NMSBoxes(nms_boxes, scores, conf, 0.55)
+            for raw_idx in keep:
+                idx = int(np.asarray(raw_idx).item())
+                boxes.append(candidates[idx])
+        boxes = _filter_nested_boxes(boxes, containment_thr=0.65)
         points = []
         for b in boxes:
             cx = int(round((b["x1"] + b["x2"]) * 0.5))
@@ -245,7 +251,7 @@ class SheepCounterService:
         request: Request,
         use_sahi: bool = True,
         model_name: str = "rtdetr-l",
-        conf: float = 0.28,
+        conf: float = 0.24,
         slice_size: int = 640,
         overlap: float = 0.25,
     ) -> Dict[str, Any]:

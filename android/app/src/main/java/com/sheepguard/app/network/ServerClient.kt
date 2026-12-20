@@ -193,9 +193,9 @@ class ServerClient {
     ): OnDemandCountResult {
         val base = normalizeBaseUrl(baseUrl)
         val endpoint = if (!camId.isNullOrBlank()) {
-            "$base/api/cameras/$camId/count?use_sahi=$useSahi"
+            "$base/api/cameras/$camId/count?use_sahi=$useSahi&model_name=rtdetr-l"
         } else {
-            "$base/count?use_sahi=$useSahi"
+            "$base/count?use_sahi=$useSahi&model_name=rtdetr-l"
         }
         val req = Request.Builder()
             .url(endpoint)
@@ -329,7 +329,7 @@ class ServerClient {
             .build()
         val camQ = if (!camId.isNullOrBlank()) "&camera_id=$camId" else ""
         val req = Request.Builder()
-            .url("$base/count?use_sahi=$useSahi$camQ")
+            .url("$base/count?use_sahi=$useSahi&model_name=rtdetr-l$camQ")
             .post(body)
             .build()
         countClient.newCall(req).execute().use { resp ->

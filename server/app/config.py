@@ -77,7 +77,7 @@ class AppConfig(BaseModel):
     detector_backend: str = "gpu_rtdetr"
     model_path: str = str(MODELS_DIR / "rtdetr-l.pt")
     input_size: int = 960
-    conf_threshold: float = 0.26
+    conf_threshold: float = 0.24
     person_conf_threshold: float = 0.36
     iou_threshold: float = 0.55
     auto_night_enhance: bool = True

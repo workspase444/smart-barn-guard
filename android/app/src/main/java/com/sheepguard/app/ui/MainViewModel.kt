@@ -99,13 +99,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _toastMessage = MutableStateFlow<String?>(null)
     val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
 
+    private val _autoRefreshEnabled = MutableStateFlow(prefs.getBoolean("auto_refresh", true))
+    val autoRefreshEnabled: StateFlow<Boolean> = _autoRefreshEnabled.asStateFlow()
+
+    private val _lastSyncTimeText = MutableStateFlow("")
+    val lastSyncTimeText: StateFlow<String> = _lastSyncTimeText.asStateFlow()
+
     private var webSocket: WebSocket? = null
     private var streamJob: Job? = null
     private var reconnectJob: Job? = null
+    private var autoRefreshJob: Job? = null
 
     init {
         createNotificationChannel()
         reconnect()
+        startAutoRefreshLoop()
     }
 
     fun activeBaseUrl(): String {
@@ -148,6 +156,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 client.fetchStatus(base)?.let { st ->
                     val resolved = syncOrRestoreCameras(base, st)
                     _status.value = resolved
+                    _connected.value = true
+                    markSyncedNow()
                 }
                 _events.value = client.fetchEvents(base)
                 _cameraPresets.value = client.fetchCameraPresets(base)
@@ -156,18 +166,69 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             webSocket = client.connectWebSocket(
                 baseUrl = base,
-                onStatus = { s -> _status.value = s },
+                onStatus = { s ->
+                    _status.value = s
+                    markSyncedNow()
+                },
                 onThiefAlert = { msg, _ ->
                     showThiefNotification(msg)
                     refreshEvents()
                 },
                 onConnectionChanged = { ok ->
                     _connected.value = ok
-                    if (!ok) {
-                        scheduleReconnect()
-                    }
+                    if (ok) markSyncedNow() else scheduleReconnect()
                 }
             )
+        }
+    }
+
+    private fun markSyncedNow() {
+        val fmt = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault())
+        _lastSyncTimeText.value = fmt.format(java.util.Date())
+    }
+
+    fun toggleAutoRefresh(enabled: Boolean) {
+        _autoRefreshEnabled.value = enabled
+        prefs.edit().putBoolean("auto_refresh", enabled).apply()
+        if (enabled) startAutoRefreshLoop() else autoRefreshJob?.cancel()
+    }
+
+    fun refreshNow() {
+        val base = activeBaseUrl()
+        if (base.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                client.fetchStatus(base)?.let { st ->
+                    _status.value = st
+                    _connected.value = true
+                    markSyncedNow()
+                }
+                _events.value = client.fetchEvents(base)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun startAutoRefreshLoop() {
+        autoRefreshJob?.cancel()
+        autoRefreshJob = viewModelScope.launch(Dispatchers.IO) {
+            while (isActive) {
+                delay(10000)
+                if (_autoRefreshEnabled.value) {
+                    val base = activeBaseUrl()
+                    if (base.isNotBlank()) {
+                        try {
+                            client.fetchStatus(base)?.let { st ->
+                                _status.value = st
+                                _connected.value = true
+                                markSyncedNow()
+                            }
+                            _events.value = client.fetchEvents(base)
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+            }
         }
     }
 
