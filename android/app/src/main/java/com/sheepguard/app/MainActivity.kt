@@ -843,52 +843,63 @@ private fun GateVideoLineDialog(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 320.dp)
-                        .aspectRatio(pending.aspectRatio)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(Color.Black)
-                        .onSizeChanged { boxSize = it }
-                        .pointerInput(boxSize) {
-                            detectTapGestures { offset ->
-                                if (boxSize.width <= 1 || boxSize.height <= 1) return@detectTapGestures
-                                val nx = (offset.x / boxSize.width.toFloat()).coerceIn(0.02f, 0.98f)
-                                val ny = (offset.y / boxSize.height.toFloat()).coerceIn(0.05f, 0.95f)
-                                val pt = NormPoint(nx, ny)
-                                if (tapStage == 0) {
-                                    startPt = pt
-                                    endPt = NormPoint(if (nx < 0.5f) 0.95f else 0.05f, ny)
-                                    tapStage = 1
-                                } else {
-                                    endPt = pt
-                                    tapStage = 0
-                                }
-                            }
-                        },
+                        .height(270.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    pending.preview?.let { bmp ->
-                        Image(
-                            bitmap = bmp.asImageBitmap(),
-                            contentDescription = "معاينة الفيديو",
-                            modifier = Modifier.fillMaxSize(),
-                            contentScale = ContentScale.FillBounds
-                        )
-                    }
-                    Canvas(modifier = Modifier.fillMaxSize()) {
-                        val w = size.width
-                        val h = size.height
-                        val p1 = Offset(startPt.x * w, startPt.y * h)
-                        val p2 = Offset(endPt.x * w, endPt.y * h)
-                        drawLine(Color(0xFFFACC15), start = p1, end = p2, strokeWidth = 4.dp.toPx())
-                        drawCircle(Color(0xFFFACC15), radius = 7.dp.toPx(), center = p1)
-                        drawCircle(Color(0xFFFACC15), radius = 7.dp.toPx(), center = p2)
-                        val mx = (p1.x + p2.x) * 0.5f
-                        val my = (p1.y + p2.y) * 0.5f
-                        val isVertical = kotlin.math.abs(p2.y - p1.y) >= kotlin.math.abs(p2.x - p1.x)
-                        val sign = if (inDirection == "left_to_right") 1f else -1f
-                        val tip = if (isVertical) Offset(mx + sign * 26.dp.toPx(), my) else Offset(mx, my + sign * 26.dp.toPx())
-                        drawLine(PrimaryGreen, start = Offset(mx, my), end = tip, strokeWidth = 4.dp.toPx())
-                        drawCircle(PrimaryGreen, radius = 5.dp.toPx(), center = tip)
+                    Box(
+                        modifier = Modifier
+                            .then(
+                                if (pending.aspectRatio < 1f) {
+                                    Modifier.fillMaxHeight().aspectRatio(pending.aspectRatio, matchHeightConstraintsFirst = true)
+                                } else {
+                                    Modifier.fillMaxWidth().aspectRatio(pending.aspectRatio)
+                                }
+                            )
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color.Black)
+                            .onSizeChanged { boxSize = it }
+                            .pointerInput(boxSize) {
+                                detectTapGestures { offset ->
+                                    if (boxSize.width <= 1 || boxSize.height <= 1) return@detectTapGestures
+                                    val nx = (offset.x / boxSize.width.toFloat()).coerceIn(0.02f, 0.98f)
+                                    val ny = (offset.y / boxSize.height.toFloat()).coerceIn(0.05f, 0.95f)
+                                    val pt = NormPoint(nx, ny)
+                                    if (tapStage == 0) {
+                                        startPt = pt
+                                        endPt = NormPoint(if (nx < 0.5f) 0.95f else 0.05f, ny)
+                                        tapStage = 1
+                                    } else {
+                                        endPt = pt
+                                        tapStage = 0
+                                    }
+                                }
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        pending.preview?.let { bmp ->
+                            Image(
+                                bitmap = bmp.asImageBitmap(),
+                                contentDescription = "معاينة الفيديو",
+                                modifier = Modifier.fillMaxSize(),
+                                contentScale = ContentScale.FillBounds
+                            )
+                        }
+                        Canvas(modifier = Modifier.fillMaxSize()) {
+                            val w = size.width
+                            val h = size.height
+                            val p1 = Offset(startPt.x * w, startPt.y * h)
+                            val p2 = Offset(endPt.x * w, endPt.y * h)
+                            drawLine(Color(0xFFFACC15), start = p1, end = p2, strokeWidth = 4.dp.toPx())
+                            drawCircle(Color(0xFFFACC15), radius = 7.dp.toPx(), center = p1)
+                            drawCircle(Color(0xFFFACC15), radius = 7.dp.toPx(), center = p2)
+                            val mx = (p1.x + p2.x) * 0.5f
+                            val my = (p1.y + p2.y) * 0.5f
+                            val isVertical = kotlin.math.abs(p2.y - p1.y) >= kotlin.math.abs(p2.x - p1.x)
+                            val sign = if (inDirection == "left_to_right") 1f else -1f
+                            val tip = if (isVertical) Offset(mx + sign * 26.dp.toPx(), my) else Offset(mx, my + sign * 26.dp.toPx())
+                            drawLine(PrimaryGreen, start = Offset(mx, my), end = tip, strokeWidth = 4.dp.toPx())
+                            drawCircle(PrimaryGreen, radius = 5.dp.toPx(), center = tip)
+                        }
                     }
                 }
 
