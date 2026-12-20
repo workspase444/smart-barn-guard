@@ -51,11 +51,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         "http://192.168.8.103:8000"
     }
 
-    private val _localUrl = MutableStateFlow(prefs.getString("local_url", defaultLocalUrl) ?: defaultLocalUrl)
+    private val _localUrl = MutableStateFlow(
+        prefs.getString("local_url", defaultLocalUrl).takeUnless { it.isNullOrBlank() } ?: defaultLocalUrl
+    )
     val localUrl: StateFlow<String> = _localUrl.asStateFlow()
 
     private val _remoteUrl = MutableStateFlow(
-        prefs.getString("remote_url", DEFAULT_RENDER_URL) ?: DEFAULT_RENDER_URL
+        prefs.getString("remote_url", DEFAULT_RENDER_URL).takeUnless { it.isNullOrBlank() } ?: DEFAULT_RENDER_URL
     )
     val remoteUrl: StateFlow<String> = _remoteUrl.asStateFlow()
 
@@ -134,8 +136,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun saveConnection(local: String, remote: String, newMode: ConnectionMode) {
-        _localUrl.value = local.trim()
-        _remoteUrl.value = remote.trim()
+        _localUrl.value = local.trim().ifBlank { defaultLocalUrl }
+        _remoteUrl.value = remote.trim().ifBlank { DEFAULT_RENDER_URL }
         _mode.value = newMode
         prefs.edit()
             .putString("local_url", _localUrl.value)
