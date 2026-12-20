@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import os
 import sys
 import tempfile
 import time
 from pathlib import Path
+
+os.environ.setdefault("DISABLE_REMOTE_CONFIG_SYNC", "1")
 
 import numpy as np
 
@@ -143,10 +146,33 @@ def test_api_health_and_roles():
             _ = manager
 
 
+def test_config_persistence_env_and_url():
+    import json
+    import app.config as app_cfg_mod
+
+    orig_cfg = app_cfg_mod.CONFIG_PATH
+    with tempfile.TemporaryDirectory() as tmp:
+        app_cfg_mod.CONFIG_PATH = Path(tmp) / "missing_config.json"
+        os.environ["CAMERAS_CONFIG_JSON"] = json.dumps(
+            [{"id": "cam_test", "name": "كاميرا الزريبة", "role": "thief", "video_source": "rtsp://1.2.3.4/cam"}]
+        )
+        try:
+            loaded = app_cfg_mod.load_config()
+            assert len(loaded.cameras) == 1
+            assert loaded.cameras[0].video_source == "rtsp://1.2.3.4/cam"
+            assert loaded.cameras[0].role == "thief"
+            derived = app_cfg_mod.resolve_modal_config_url("https://workspase444--count-sheep.us-east.modal.run")
+            assert derived == "https://workspase444--barn-config-sync.us-east.modal.run"
+        finally:
+            os.environ.pop("CAMERAS_CONFIG_JSON", None)
+            app_cfg_mod.CONFIG_PATH = orig_cfg
+
+
 if __name__ == "__main__":
     test_motion_gate()
     test_tracker_counting_and_intruder()
     test_database_roundtrip()
     test_onnx_model_if_present()
     test_api_health_and_roles()
+    test_config_persistence_env_and_url()
     print("ALL TESTS PASSED")

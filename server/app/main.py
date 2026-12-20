@@ -17,7 +17,17 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from .cameras import CAMERA_PRESETS, CameraBuildRequest, build_camera_url, test_camera_url
-from .config import AppConfig, BASE_DIR, CameraConfig, DATA_DIR, MODELS_DIR, SNAPSHOTS_DIR, ensure_dirs, load_config
+from .config import (
+    AppConfig,
+    BASE_DIR,
+    CameraConfig,
+    DATA_DIR,
+    MODELS_DIR,
+    SNAPSHOTS_DIR,
+    ensure_dirs,
+    load_config,
+    resolve_modal_config_url,
+)
 from .database import Database
 from .notifier import Notifier
 from .pipeline import MultiCameraManager
@@ -105,11 +115,21 @@ def health_check():
         "backend": manager.cfg.detector_backend,
         "model_ready": manager.detector_mgr.is_ready,
         "modal_configured": bool(modal_url),
+        "config_sync_configured": bool(resolve_modal_config_url(modal_url)),
         "thief_detection": "MotionGate + YOLO11n ONNX (CPU)",
         "cameras_total": len(cams),
         "cameras_thief": sum(1 for c in cams if c.get("role") in ("thief", "gate", "both")),
         "cameras_count": sum(1 for c in cams if c.get("role") in ("count", "barn", "both")),
     }
+
+
+@app.get("/api/export-config-env")
+def export_config_env():
+    """Returns compact JSON string suitable for optional Render CAMERAS_CONFIG_JSON env var."""
+    cams = [c.model_dump() for c in manager.cfg.cameras]
+    import json
+
+    return {"cameras_count": len(cams), "CAMERAS_CONFIG_JSON": json.dumps(cams, ensure_ascii=False)}
 
 
 @app.get("/api/status")

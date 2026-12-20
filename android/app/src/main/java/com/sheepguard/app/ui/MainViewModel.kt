@@ -138,7 +138,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                client.fetchStatus(base)?.let { _status.value = it }
+                client.fetchStatus(base)?.let { st ->
+                    val resolved = syncOrRestoreCameras(base, st)
+                    _status.value = resolved
+                }
                 _events.value = client.fetchEvents(base)
                 _cameraPresets.value = client.fetchCameraPresets(base)
             } catch (_: Exception) {
@@ -240,7 +243,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 _cameraTestResult.value = res
                 if (res.ok && applyImmediately) {
-                    client.fetchStatus(base)?.let { _status.value = it }
+                    client.fetchStatus(base)?.let { st ->
+                        _status.value = st
+                        cacheCamerasIfConfigured(base, st)
+                    }
                     _toastMessage.value = "تم ربط الكاميرا وتشغيل المراقبة"
                 }
             } catch (e: Exception) {
@@ -278,7 +284,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 if (client.updateCameraRole(base, camId, role)) {
-                    client.fetchStatus(base)?.let { _status.value = it }
+                    client.fetchStatus(base)?.let { st ->
+                        _status.value = st
+                        cacheCamerasIfConfigured(base, st)
+                    }
                     _toastMessage.value = "تم تحديث دور الكاميرا"
                 }
             } catch (e: Exception) {
@@ -287,12 +296,43 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun cacheCamerasIfConfigured(base: String, st: com.sheepguard.app.data.ServerStatus) {
+        val hasConfigured = st.cameras.any { it.videoSource.isNotBlank() } || st.videoSource.isNotBlank()
+        if (!hasConfigured) return
+        val raw = client.fetchConfigRaw(base) ?: return
+        prefs.edit().putString("cached_config_${_mode.value.name}", raw).apply()
+    }
+
+    private fun syncOrRestoreCameras(
+        base: String,
+        st: com.sheepguard.app.data.ServerStatus
+    ): com.sheepguard.app.data.ServerStatus {
+        val serverHasSource = st.cameras.any { it.videoSource.isNotBlank() } || st.videoSource.isNotBlank()
+        val key = "cached_config_${_mode.value.name}"
+        if (serverHasSource) {
+            client.fetchConfigRaw(base)?.let { raw ->
+                prefs.edit().putString(key, raw).apply()
+            }
+            return st
+        }
+        val cached = prefs.getString(key, null)
+        if (!cached.isNullOrBlank()) {
+            if (client.restoreCamerasFromCachedConfig(base, cached)) {
+                return client.fetchStatus(base) ?: st
+            }
+        }
+        return st
+    }
+
     fun deleteCamera(camId: String) {
         val base = activeBaseUrl()
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 if (client.deleteCamera(base, camId)) {
-                    client.fetchStatus(base)?.let { _status.value = it }
+                    client.fetchStatus(base)?.let { st ->
+                        _status.value = st
+                        cacheCamerasIfConfigured(base, st)
+                    }
                     _toastMessage.value = "تم حذف الكاميرا"
                 }
             } catch (e: Exception) {
@@ -314,7 +354,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val ok = client.updateVideoSource(base, source, ntfyUrl)
-                _toastMessage.value = if (ok) "تم تحديث مصدر الكاميرا" else "فشل تحديث الإعدادات"
+                if (ok) {
+                    client.fetchStatus(base)?.let { st ->
+                        _status.value = st
+                        cacheCamerasIfConfigured(base, st)
+                    }
+                }
+                _toastMessage.value = if (ok) "تم تحديث مصدر الكاميرا وحفظه" else "فشل تحديث الإعدادات"
             } catch (e: Exception) {
                 _toastMessage.value = "خطأ: ${e.message}"
             }

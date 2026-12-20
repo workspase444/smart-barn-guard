@@ -232,6 +232,34 @@ class ServerClient {
         apiClient.newCall(req).execute().use { return it.isSuccessful }
     }
 
+    fun fetchConfigRaw(baseUrl: String): String? {
+        val url = "${normalizeBaseUrl(baseUrl)}/api/config"
+        val req = Request.Builder().url(url).get().build()
+        apiClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return null
+            return resp.body?.string()
+        }
+    }
+
+    fun restoreCamerasFromCachedConfig(baseUrl: String, cachedJson: String): Boolean {
+        val base = normalizeBaseUrl(baseUrl)
+        val liveRaw = fetchConfigRaw(base) ?: return false
+        val liveObj = JSONObject(liveRaw)
+        val cachedObj = JSONObject(cachedJson)
+        val cachedCams = cachedObj.optJSONArray("cameras") ?: return false
+        if (cachedCams.length() == 0) return false
+        liveObj.put("cameras", cachedCams)
+        liveObj.put("video_source", cachedObj.optString("video_source", ""))
+        if (cachedObj.optString("ntfy_topic_url", "").isNotBlank()) {
+            liveObj.put("ntfy_topic_url", cachedObj.optString("ntfy_topic_url", ""))
+        }
+        val postReq = Request.Builder()
+            .url("$base/api/config")
+            .post(liveObj.toString().toRequestBody(jsonMediaType))
+            .build()
+        apiClient.newCall(postReq).execute().use { return it.isSuccessful }
+    }
+
     fun fetchEvents(baseUrl: String, limit: Int = 40): List<GuardEvent> {
         val url = "${normalizeBaseUrl(baseUrl)}/api/events?limit=$limit"
         val req = Request.Builder().url(url).get().build()

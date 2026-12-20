@@ -17,6 +17,9 @@ APP_NAME = "smart-barn-sheep-counter"
 MODELS_DIR = "/opt/models"
 SHEEP_CLASS_ID = 18  # COCO class_id for 'sheep'
 
+config_volume = modal.Volume.from_name("smart-barn-config", create_if_missing=True)
+config_image = modal.Image.debian_slim(python_version="3.11").pip_install("fastapi[standard]>=0.115.0")
+
 image = (
     modal.Image.debian_slim(python_version="3.11")
     .apt_install("libglib2.0-0", "libgl1")
@@ -287,6 +290,47 @@ class SheepCounterService:
             slice_size=slice_size,
             overlap=overlap,
         )
+
+
+@app.cls(
+    image=config_image,
+    cpu=0.25,
+    memory=256,
+    scaledown_window=15,
+    timeout=30,
+    volumes={"/vol": config_volume},
+)
+class ConfigSyncService:
+    """Free persistent config storage (Modal 1 TiB Volume) surviving Render Free restarts/redeploys."""
+
+    @modal.fastapi_endpoint(method="POST", label="barn-config-sync")
+    async def sync_config(self, request: Request) -> Dict[str, Any]:
+        import json
+
+        vol_file = Path("/vol/config.json")
+        body = await request.json()
+        action = str(body.get("action", "get")).strip().lower()
+
+        if action == "set":
+            cfg_obj = body.get("config")
+            if not isinstance(cfg_obj, dict):
+                raise HTTPException(status_code=400, detail="Missing 'config' dict")
+            vol_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp = vol_file.with_suffix(".tmp")
+            tmp.write_text(json.dumps(cfg_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(vol_file)
+            config_volume.commit()
+            cams = cfg_obj.get("cameras") or []
+            return {"ok": True, "action": "set", "saved_cameras": len(cams)}
+
+        config_volume.reload()
+        if not vol_file.exists():
+            return {"ok": True, "action": "get", "found": False, "config": None}
+        try:
+            data = json.loads(vol_file.read_text(encoding="utf-8"))
+        except Exception:
+            return {"ok": True, "action": "get", "found": False, "config": None}
+        return {"ok": True, "action": "get", "found": True, "config": data}
 
 
 @app.local_entrypoint()
