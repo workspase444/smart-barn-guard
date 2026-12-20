@@ -314,15 +314,22 @@ class ServerClient {
         apiClient.newCall(putReq).execute().use { return it.isSuccessful }
     }
 
-    fun countUploadedImage(baseUrl: String, bytes: ByteArray, fileName: String, useSahi: Boolean = true): OnDemandCountResult {
+    fun countUploadedImage(
+        baseUrl: String,
+        bytes: ByteArray,
+        fileName: String,
+        useSahi: Boolean = true,
+        camId: String? = null
+    ): OnDemandCountResult {
         val base = normalizeBaseUrl(baseUrl)
         val mediaType = "image/jpeg".toMediaType()
         val body = MultipartBody.Builder()
             .setType(MultipartBody.FORM)
             .addFormDataPart("file", fileName, bytes.toRequestBody(mediaType))
             .build()
+        val camQ = if (!camId.isNullOrBlank()) "&camera_id=$camId" else ""
         val req = Request.Builder()
-            .url("$base/count?use_sahi=$useSahi")
+            .url("$base/count?use_sahi=$useSahi$camQ")
             .post(body)
             .build()
         countClient.newCall(req).execute().use { resp ->

@@ -347,7 +347,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return bytes to fileName
     }
 
-    fun countImageFromPhoneUri(uri: Uri, useSahi: Boolean = true) {
+    fun countImageFromPhoneUri(uri: Uri, useSahi: Boolean = true, camId: String? = "cam_1") {
         val base = activeBaseUrl()
         if (base.isBlank()) return
         _countingOnDemand.value = true
@@ -358,12 +358,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _toastMessage.value = "تعذّر قراءة الصورة من الهاتف"
                     return@launch
                 }
-                val res = client.countUploadedImage(base, pair.first, pair.second, useSahi)
+                val res = client.countUploadedImage(base, pair.first, pair.second, useSahi, camId)
                 _lastPhotoCountResult.value = res
-                _toastMessage.value = if (res.ok) {
-                    "النتيجة: ${res.count} رأس (${res.inferenceMs.toInt()} ms)"
+                if (res.ok) {
+                    client.fetchStatus(base)?.let { _status.value = it }
+                    refreshEvents()
+                    _toastMessage.value = "تم عدّ ${res.count} خروف من الصورة بنجاح"
                 } else {
-                    "فشل العدّ: ${res.message}"
+                    _toastMessage.value = "تعذّر العدّ: ${res.message}"
                 }
             } catch (e: Exception) {
                 _toastMessage.value = "خطأ في عدّ الصورة: ${e.message}"
@@ -406,9 +408,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _toastMessage.value = if (res.ok) {
                     client.fetchStatus(base)?.let { _status.value = it }
                     refreshEvents()
-                    "تم عدّ ${res.count} رأس (${res.inferenceMs.toInt()} ms)"
+                    "تم عدّ ${res.count} خروف بنجاح"
                 } else {
-                    "تعذّر العدّ: ${res.message}"
+                    if (res.message.contains("لا يوجد إطار") || res.message.contains("تعذّر التقاط")) {
+                        "الكاميرا غير مربوطة بعد — اربط الكاميرا أو اختر صورة من هاتفك"
+                    } else {
+                        "تعذّر العدّ: ${res.message}"
+                    }
                 }
             } catch (e: Exception) {
                 _toastMessage.value = "خطأ أثناء عدّ الأغنام: ${e.message}"
