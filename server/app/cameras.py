@@ -8,7 +8,7 @@ from pydantic import BaseModel
 
 from .config import mask_url_credentials
 
-ALLOWED_BRANDS = {"hikvision", "dahua_imou", "ezviz", "tapo", "yoosee_onvif", "custom_rtsp"}
+ALLOWED_BRANDS = {"hikvision", "dahua_imou", "ezviz", "tapo", "v380_bulb", "yoosee_onvif", "custom_rtsp"}
 _HOST_RE = re.compile(r"^[A-Za-z0-9.\-:\[\]]+$")
 
 CAMERA_PRESETS: List[Dict[str, Any]] = [
@@ -56,6 +56,18 @@ CAMERA_PRESETS: List[Dict[str, Any]] = [
         "guide_ar": (
             "1) افتح تطبيق Tapo > إعدادات الكاميرا > الإعدادات المتقدمة > حساب الكاميرا (Camera Account).\n"
             "2) أنشئ اسم مستخدم وكلمة مرور خاصين بالبث، ثم أدخلهما هنا."
+        ),
+    },
+    {
+        "id": "v380_bulb",
+        "name": "V380 Pro / كاميرا اللمبة (منفذ 8800 مباشرة)",
+        "default_port": 8800,
+        "default_user": "admin",
+        "needs_channel": False,
+        "guide_ar": (
+            "1) اربط الكاميرا أولاً بشبكة الواي فاي من تطبيق V380 Pro وأنشئ لها كلمة مرور.\n"
+            "2) يتصل التطبيق مباشرة بها على الواي فاي عبر المنفذ 8800 باستخدام معرف الجهاز (ID) المكون من 8 أرقام.\n"
+            "3) يمكنك الضغط على (بحث تلقائي) في التطبيق لالتقاط الـ IP والمعرف تلقائياً دون كتابة."
         ),
     },
     {
@@ -135,6 +147,9 @@ def build_camera_url(req: CameraBuildRequest) -> str:
         return f"rtsp://{auth}{ip}:{port}/h264_stream"
     if brand == "tapo":
         stream_name = "stream2" if is_sub else "stream1"
+        return f"rtsp://{auth}{ip}:{port}/{stream_name}"
+    if brand == "v380_bulb":
+        stream_name = "live/ch00_0" if is_sub else "live/ch00_1"
         return f"rtsp://{auth}{ip}:{port}/{stream_name}"
     if brand == "yoosee_onvif":
         return f"rtsp://{auth}{ip}:{port}/onvif1"

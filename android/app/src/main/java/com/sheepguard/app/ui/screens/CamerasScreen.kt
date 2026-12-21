@@ -14,8 +14,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SettingsEthernet
 import androidx.compose.material.icons.rounded.UploadFile
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -49,21 +52,33 @@ fun CamerasScreen(
     val presets by vm.cameraPresets.collectAsState()
     val testResult by vm.cameraTestResult.collectAsState()
     val isTesting by vm.testingCamera.collectAsState()
+    val v380Cfg by vm.v380Config.collectAsState()
+    val v380Discovering by vm.v380Discovering.collectAsState()
+    val v380Discovered by vm.v380Discovered.collectAsState()
 
     var wizardStep by remember { mutableIntStateOf(1) }
     var chosenRole by remember { mutableStateOf("gate") }
     var camSourceType by remember { mutableStateOf("cctv") }
-    var chosenBrandId by remember { mutableStateOf("hikvision") }
+    var chosenBrandId by remember { mutableStateOf("v380_bulb") }
 
-    var camIp by remember { mutableStateOf("192.168.1.64") }
-    var camPass by remember { mutableStateOf("") }
+    var camIp by remember { mutableStateOf(v380Cfg.ip.ifBlank { "192.168.8.106" }) }
+    var camV380Id by remember { mutableStateOf(if (v380Cfg.deviceId > 0L) v380Cfg.deviceId.toString() else "") }
+    var camPass by remember { mutableStateOf(v380Cfg.password) }
     var showPass by remember { mutableStateOf(false) }
     var showExtraCctv by remember { mutableStateOf(false) }
-    var camName by remember { mutableStateOf("كاميرا الباب") }
-    var camUser by remember { mutableStateOf("admin") }
-    var camPort by remember { mutableStateOf("554") }
+    var camName by remember { mutableStateOf(v380Cfg.name.ifBlank { "كاميرا الزريبة" }) }
+    var camUser by remember { mutableStateOf(v380Cfg.username.ifBlank { "admin" }) }
+    var camPort by remember { mutableStateOf(if (v380Cfg.port > 0) v380Cfg.port.toString() else "8800") }
     var camChannel by remember { mutableStateOf("1") }
     var createNew by remember { mutableStateOf(true) }
+
+    LaunchedEffect(v380Discovered) {
+        val first = v380Discovered.firstOrNull()
+        if (first != null) {
+            camIp = first.ip
+            camV380Id = first.deviceId.toString()
+        }
+    }
 
     val mediaUploadLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) {
@@ -75,6 +90,7 @@ fun CamerasScreen(
 
     val fallbackBrands = remember {
         listOf(
+            CameraPreset("v380_bulb", "كاميرا لمبة V380 Pro", 8800, "admin", false, "اتصل مباشرة عبر Wi-Fi على المنفذ 8800 بمعرف الكاميرا"),
             CameraPreset("hikvision", "Hikvision / HiLook", 554, "admin", true, "أدخل عنوان IP الجهاز وكلمة المرور"),
             CameraPreset("dahua_imou", "Dahua / IMOU", 554, "admin", true, "كلمة المرور في IMOU مكتوبة على ملصق الكاميرا"),
             CameraPreset("ezviz", "EZVIZ", 554, "admin", false, "فعّل RTSP في تطبيق EZVIZ ثم ضع رمز التحقق"),
@@ -83,7 +99,10 @@ fun CamerasScreen(
         )
     }
     val cctvBrands = remember(presets) {
-        val list = presets.filter { it.id != "ip_webcam" }
+        val list = presets.filter { it.id != "ip_webcam" }.toMutableList()
+        if (list.isNotEmpty() && list.none { it.id == "v380_bulb" }) {
+            list.add(0, fallbackBrands.first())
+        }
         list.ifEmpty { fallbackBrands }
     }
 
@@ -166,9 +185,12 @@ fun CamerasScreen(
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             FilterChip(
                                 selected = camSourceType == "cctv",
-                                onClick = { camSourceType = "cctv"; camPort = "554" },
+                                onClick = {
+                                    camSourceType = "cctv"
+                                    camPort = if (chosenBrandId == "v380_bulb") "8800" else "554"
+                                },
                                 modifier = Modifier.weight(1f),
-                                label = { Text("كاميرا مراقبة RTSP", fontSize = 12.sp) }
+                                label = { Text("كاميرا Wi-Fi / RTSP", fontSize = 12.sp) }
                             )
                             FilterChip(
                                 selected = camSourceType == "media",
@@ -203,10 +225,38 @@ fun CamerasScreen(
                                 }
                             }
 
+                            if (chosenBrandId == "v380_bulb") {
+                                OutlinedButton(
+                                    onClick = { vm.discoverV380Cameras() },
+                                    enabled = !v380Discovering,
+                                    modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 46.dp),
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = BorderStroke(1.dp, c.sky.copy(alpha = 0.7f))
+                                ) {
+                                    if (v380Discovering) {
+                                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                        Spacer(Modifier.width(8.dp))
+                                        Text("جاري البحث عن كاميرات V380...", fontSize = 12.sp, color = c.sky)
+                                    } else {
+                                        Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp), tint = c.sky)
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("بحث تلقائي عن كاميرا V380 بالواي فاي", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = c.sky)
+                                    }
+                                }
+                                OutlinedTextField(
+                                    value = camV380Id,
+                                    onValueChange = { ch -> camV380Id = ch.filter { it.isDigit() } },
+                                    label = { Text("معرف الجهاز (ID) - مثال: 88251109") },
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    modifier = Modifier.fillMaxWidth(),
+                                    singleLine = true
+                                )
+                            }
+
                             OutlinedTextField(
                                 value = camIp,
                                 onValueChange = { camIp = it },
-                                label = { Text("عنوان IP الكاميرا (مثال: 192.168.1.64)") },
+                                label = { Text(if (chosenBrandId == "v380_bulb") "عنوان IP الكاميرا (مثال: 192.168.8.106)" else "عنوان IP الكاميرا (مثال: 192.168.1.64)") },
                                 modifier = Modifier.fillMaxWidth(),
                                 singleLine = true
                             )
@@ -289,7 +339,7 @@ fun CamerasScreen(
                                         vm.testAndConnectCamera(
                                             brand = chosenBrandId,
                                             ip = camIp,
-                                            port = camPort.toIntOrNull() ?: 554,
+                                            port = camPort.toIntOrNull() ?: if (chosenBrandId == "v380_bulb") 8800 else 554,
                                             username = camUser,
                                             password = camPass,
                                             channel = camChannel.toIntOrNull() ?: 1,
@@ -297,7 +347,8 @@ fun CamerasScreen(
                                             applyImmediately = true,
                                             role = chosenRole,
                                             cameraName = camName,
-                                            createNew = createNew
+                                            createNew = createNew,
+                                            v380DeviceId = camV380Id.toLongOrNull() ?: 0L
                                         )
                                         wizardStep = 3
                                     },

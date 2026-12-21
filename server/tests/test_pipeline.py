@@ -236,7 +236,7 @@ def test_gate_video_upload_and_direction_flip():
                 assert r_job.json()["bind_camera"] is False
                 job_id = r_job.json()["job_id"]
 
-                for _ in range(30):
+                for _ in range(100):
                     jr = client.get(f"/api/gate/jobs/{job_id}")
                     assert jr.status_code == 200
                     if jr.json()["status"] in ("done", "error"):

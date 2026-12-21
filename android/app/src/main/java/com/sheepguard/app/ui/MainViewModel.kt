@@ -35,6 +35,10 @@ import com.sheepguard.app.MainActivity
 import com.sheepguard.app.ai.OnDeviceDetection
 import com.sheepguard.app.ai.OnDeviceDetector
 import com.sheepguard.app.ai.OnDeviceGateProcessor
+import com.sheepguard.app.ai.V380Client
+import com.sheepguard.app.ai.V380Config
+import com.sheepguard.app.ai.V380DiscoveredCamera
+import com.sheepguard.app.data.CameraInfo
 import com.sheepguard.app.data.AppThemeMode
 import com.sheepguard.app.data.CameraPreset
 import com.sheepguard.app.data.CameraTestResult
@@ -140,6 +144,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _testingCamera = MutableStateFlow(false)
     val testingCamera: StateFlow<Boolean> = _testingCamera.asStateFlow()
 
+    private val _v380Config = MutableStateFlow(loadV380Config())
+    val v380Config: StateFlow<V380Config> = _v380Config.asStateFlow()
+
+    private val _v380Discovering = MutableStateFlow(false)
+    val v380Discovering: StateFlow<Boolean> = _v380Discovering.asStateFlow()
+
+    private val _v380Discovered = MutableStateFlow<List<V380DiscoveredCamera>>(emptyList())
+    val v380Discovered: StateFlow<List<V380DiscoveredCamera>> = _v380Discovered.asStateFlow()
+
+    private var lastLocalThiefBeepMs = 0L
+
     private val _liveFrame = MutableStateFlow<Bitmap?>(null)
     val liveFrame: StateFlow<Bitmap?> = _liveFrame.asStateFlow()
 
@@ -232,6 +247,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         cleanupOldTempFiles()
         createNotificationChannel()
         initTts(application)
+        applyServerStatusPreservingHero(_status.value)
         reconnect()
         startAutoRefreshLoop()
     }
@@ -382,8 +398,59 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun loadV380Config(): V380Config {
+        return V380Config(
+            enabled = prefs.getBoolean("v380_enabled", false),
+            name = prefs.getString("v380_name", "كاميرا اللمبة V380") ?: "كاميرا اللمبة V380",
+            ip = prefs.getString("v380_ip", "") ?: "",
+            port = prefs.getInt("v380_port", 8800),
+            deviceId = prefs.getLong("v380_id", 0L),
+            username = prefs.getString("v380_user", "admin") ?: "admin",
+            password = prefs.getString("v380_pass", "") ?: "",
+            role = prefs.getString("v380_role", "both") ?: "both"
+        )
+    }
+
+    private fun saveV380Config(cfg: V380Config) {
+        _v380Config.value = cfg
+        prefs.edit()
+            .putBoolean("v380_enabled", cfg.enabled)
+            .putString("v380_name", cfg.name)
+            .putString("v380_ip", cfg.ip)
+            .putInt("v380_port", cfg.port)
+            .putLong("v380_id", cfg.deviceId)
+            .putString("v380_user", cfg.username)
+            .putString("v380_pass", cfg.password)
+            .putString("v380_role", cfg.role)
+            .apply()
+    }
+
+    private fun mergeLocalV380Camera(st: ServerStatus): ServerStatus {
+        val cfg = _v380Config.value
+        val remoteCams = st.cameras.filter { it.id != "v380_local" }
+        if (!cfg.enabled || cfg.ip.isBlank() || cfg.deviceId <= 0L) {
+            return st.copy(cameras = remoteCams)
+        }
+        val prevLocal = _status.value.cameras.find { it.id == "v380_local" }
+        val localCam = CameraInfo(
+            id = "v380_local",
+            name = cfg.name.ifBlank { "كاميرا V380 (${cfg.deviceId})" },
+            role = cfg.role,
+            status = "running",
+            videoSource = "v380://${cfg.ip}:${cfg.port}?id=${cfg.deviceId}",
+            armed = prevLocal?.armed ?: true,
+            pointMode = prevLocal?.pointMode ?: true,
+            liveSheep = prevLocal?.liveSheep ?: 0,
+            intruderActive = prevLocal?.intruderActive ?: false
+        )
+        if (_selectedCamId.value == "cam_1" && remoteCams.none { it.id == "cam_1" && it.videoSource.isNotBlank() }) {
+            _selectedCamId.value = "v380_local"
+        }
+        return st.copy(cameras = listOf(localCam) + remoteCams)
+    }
+
     private fun applyServerStatusPreservingHero(st: ServerStatus) {
-        _status.value = st
+        _status.value = mergeLocalV380Camera(st)
         if (st.liveSheep > 0) {
             persistDisplayCount(st.liveSheep, "كاميرا الزريبة")
         }
@@ -509,6 +576,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun discoverV380Cameras() {
+        if (_v380Discovering.value) return
+        _v380Discovering.value = true
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val found = V380Client.discoverCameras(timeoutMs = 1500)
+                _v380Discovered.value = found
+                _toastMessage.value = if (found.isNotEmpty()) {
+                    "تم العثور على ${found.size} كاميرا V380 على الشبكة"
+                } else {
+                    "لم تُكتشف كاميرا تلقائياً — تأكد من اتصالها بنفس الواي فاي"
+                }
+            } finally {
+                _v380Discovering.value = false
+            }
+        }
+    }
+
     fun testAndConnectCamera(
         brand: String,
         ip: String,
@@ -521,11 +606,44 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         role: String = "both",
         cameraName: String = "",
         createNew: Boolean = false,
-        cameraId: String = ""
+        cameraId: String = "",
+        v380DeviceId: Long = 0L
     ) {
-        val base = activeBaseUrl()
         _testingCamera.value = true
         _cameraTestResult.value = null
+        if (brand == "v380_bulb") {
+            viewModelScope.launch(Dispatchers.IO) {
+                try {
+                    val cfg = V380Config(
+                        enabled = true,
+                        name = cameraName.ifBlank { "كاميرا اللمبة V380" },
+                        ip = ip.trim(),
+                        port = if (port in 1..65535) port else 8800,
+                        deviceId = v380DeviceId,
+                        username = username.ifBlank { "admin" },
+                        password = password,
+                        role = role
+                    )
+                    val res = V380Client.testAndCaptureFrame(cfg, highRes = true)
+                    if (res.ok) {
+                        saveV380Config(cfg)
+                        _selectedCamId.value = "v380_local"
+                        res.snapshot?.let { _liveFrame.value = it }
+                        _status.value = mergeLocalV380Camera(_status.value)
+                        _cameraTestResult.value = CameraTestResult(true, "v380://${cfg.ip}:${cfg.port}", res.message)
+                        _toastMessage.value = "تم ربط كاميرا V380 بنجاح"
+                    } else {
+                        _cameraTestResult.value = CameraTestResult(false, "", res.message)
+                    }
+                } catch (e: Exception) {
+                    _cameraTestResult.value = CameraTestResult(false, "", "تعذّر فحص V380: ${e.message}")
+                } finally {
+                    _testingCamera.value = false
+                }
+            }
+            return
+        }
+        val base = activeBaseUrl()
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val res = client.buildAndTestCamera(
@@ -546,6 +664,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleCameraArmed(camId: String, armed: Boolean) {
+        if (camId == "v380_local") {
+            _status.value = _status.value.copy(
+                cameras = _status.value.cameras.map { if (it.id == camId) it.copy(armed = armed) else it }
+            )
+            _toastMessage.value = if (armed) "تم تفعيل حراسة الكاميرا" else "تم إيقاف حراسة الكاميرا"
+            return
+        }
         val base = activeBaseUrl()
         viewModelScope.launch(Dispatchers.IO) {
             try {
@@ -561,6 +686,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setCameraCountingMode(camId: String, denseFlockMode: Boolean? = null, pointMode: Boolean? = null) {
+        if (camId == "v380_local") {
+            _status.value = _status.value.copy(
+                cameras = _status.value.cameras.map {
+                    if (it.id == camId) it.copy(pointMode = pointMode ?: it.pointMode) else it
+                }
+            )
+            return
+        }
         val base = activeBaseUrl()
         viewModelScope.launch(Dispatchers.IO) {
             try {
@@ -588,6 +721,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setCameraRole(camId: String, role: String) {
+        if (camId == "v380_local") {
+            saveV380Config(_v380Config.value.copy(role = role))
+            _status.value = mergeLocalV380Camera(_status.value)
+            _toastMessage.value = "تم تحديث دور الكاميرا"
+            return
+        }
         val base = activeBaseUrl()
         viewModelScope.launch(Dispatchers.IO) {
             try {
@@ -602,6 +741,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteCamera(camId: String) {
+        if (camId == "v380_local") {
+            if (streamJob?.isActive == true && _selectedCamId.value == "v380_local") stopLiveStream()
+            saveV380Config(_v380Config.value.copy(enabled = false))
+            _status.value = mergeLocalV380Camera(_status.value)
+            _selectedCamId.value = _status.value.cameras.firstOrNull()?.id ?: "cam_1"
+            _toastMessage.value = "تم فصل كاميرا V380"
+            return
+        }
         val base = activeBaseUrl()
         viewModelScope.launch(Dispatchers.IO) {
             try {
@@ -804,7 +951,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun isLocalV380Target(camId: String?): Boolean {
+        val cfg = _v380Config.value
+        if (!cfg.enabled || cfg.ip.isBlank() || cfg.deviceId <= 0L) return false
+        if (camId == "v380_local") return true
+        val chosen = camId ?: _selectedCamId.value
+        if (chosen == "v380_local") return true
+        val match = _status.value.cameras.find { it.id == chosen }
+        return match?.videoSource?.startsWith("v380://") == true || _status.value.cameras.none { it.id != "v380_local" && it.videoSource.isNotBlank() }
+    }
+
     fun triggerOnDemandCount(camId: String? = null, useSahi: Boolean = true) {
+        if (isLocalV380Target(camId)) {
+            _countingOnDemand.value = true
+            viewModelScope.launch(Dispatchers.IO) {
+                try {
+                    val res = V380Client.testAndCaptureFrame(_v380Config.value, highRes = true)
+                    val bmp = res.snapshot
+                    if (bmp == null) {
+                        _toastMessage.value = res.message.ifBlank { "تعذّر التقاط لقطة من كاميرا V380" }
+                        return@launch
+                    }
+                    val tmpFile = File(getApplication<Application>().cacheDir, "v380_snap_${System.currentTimeMillis()}.jpg")
+                    java.io.FileOutputStream(tmpFile).use { out ->
+                        bmp.compress(Bitmap.CompressFormat.JPEG, 92, out)
+                    }
+                    bmp.recycle()
+                    countImageFromPhoneUri(Uri.fromFile(tmpFile), useSahi = useSahi, camId = "v380_local")
+                } catch (e: Exception) {
+                    _toastMessage.value = "خطأ في لقطة V380: ${e.message}"
+                } finally {
+                    _countingOnDemand.value = false
+                }
+            }
+            return
+        }
         val base = activeBaseUrl()
         if (base.isBlank()) return
         _countingOnDemand.value = true
@@ -1387,10 +1568,57 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun startLiveStream() {
         if (streamJob?.isActive == true) return
-        val base = activeBaseUrl()
-        if (base.isBlank()) return
         val camId = _selectedCamId.value
         _streamError.value = null
+        if (isLocalV380Target(camId)) {
+            val cfg = _v380Config.value
+            streamJob = viewModelScope.launch(Dispatchers.IO) {
+                var lastAiMs = 0L
+                V380Client.streamFrames(
+                    cfg = cfg,
+                    highRes = false,
+                    isActive = { isActive },
+                    onFrame = { raw ->
+                        var displayBmp = raw
+                        val now = System.currentTimeMillis()
+                        if (now - lastAiMs >= 1200L) {
+                            lastAiMs = now
+                            val camState = _status.value.cameras.find { it.id == "v380_local" }
+                            val dets = onDeviceDetector.detect(
+                                bitmap = raw,
+                                sheepConf = 0.25f,
+                                personConf = 0.45f,
+                                iouThreshold = 0.55f,
+                                targetClasses = intArrayOf(0, 18)
+                            )
+                            val sheepCnt = dets.count { it.classId == 18 }
+                            val personDets = dets.filter { it.classId == 0 }
+                            val intruder = (camState?.armed ?: true) && cfg.role in listOf("thief", "both") && personDets.isNotEmpty()
+                            if (camState?.pointMode != false && dets.isNotEmpty()) {
+                                val annotated = raw.copy(Bitmap.Config.ARGB_8888, true)
+                                drawCountDots(annotated, dets.filter { it.classId == 18 })
+                                displayBmp = annotated
+                            }
+                            _status.value = _status.value.copy(
+                                cameras = _status.value.cameras.map {
+                                    if (it.id == "v380_local") it.copy(liveSheep = sheepCnt, intruderActive = intruder) else it
+                                }
+                            )
+                            if (intruder && now - lastLocalThiefBeepMs >= 10_000L) {
+                                lastLocalThiefBeepMs = now
+                                playQuickSirenBeep()
+                                showThiefNotification("رُصد شخص أمام كاميرا V380!")
+                            }
+                        }
+                        _liveFrame.value = displayBmp
+                    },
+                    onError = { err -> _streamError.value = err }
+                )
+            }
+            return
+        }
+        val base = activeBaseUrl()
+        if (base.isBlank()) return
         streamJob = viewModelScope.launch(Dispatchers.IO) {
             client.streamMjpeg(
                 baseUrl = base,
