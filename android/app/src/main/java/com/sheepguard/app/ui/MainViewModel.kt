@@ -4,26 +4,36 @@ import android.Manifest
 import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.media.AudioManager
 import android.media.MediaMetadataRetriever
 import android.media.RingtoneManager
+import android.media.ToneGenerator
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.sheepguard.app.data.AppThemeMode
 import com.sheepguard.app.data.CameraPreset
 import com.sheepguard.app.data.CameraTestResult
 import com.sheepguard.app.data.ConnectionMode
+import com.sheepguard.app.data.FlockHistoryEntry
 import com.sheepguard.app.data.GateJobStatus
 import com.sheepguard.app.data.GuardEvent
 import com.sheepguard.app.data.NormPoint
 import com.sheepguard.app.data.OnDemandCountResult
+import com.sheepguard.app.data.PendingGateVideo
 import com.sheepguard.app.data.ServerStatus
 import com.sheepguard.app.network.ServerClient
 import kotlinx.coroutines.Dispatchers
@@ -35,6 +45,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import okhttp3.WebSocket
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val prefs = application.getSharedPreferences("sheep_guard_prefs", Context.MODE_PRIVATE)
@@ -118,14 +131,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _activeGateJob = MutableStateFlow<GateJobStatus?>(null)
     val activeGateJob: StateFlow<GateJobStatus?> = _activeGateJob.asStateFlow()
 
-    data class PendingGateVideo(
-        val uri: Uri,
-        val preview: Bitmap?,
-        val aspectRatio: Float
-    )
-
     private val _pendingGateVideo = MutableStateFlow<PendingGateVideo?>(null)
     val pendingGateVideo: StateFlow<PendingGateVideo?> = _pendingGateVideo.asStateFlow()
+
+    private val _themeMode = MutableStateFlow(
+        runCatching { AppThemeMode.valueOf(prefs.getString("theme_mode", "AUTO") ?: "AUTO") }
+            .getOrDefault(AppThemeMode.AUTO)
+    )
+    val themeMode: StateFlow<AppThemeMode> = _themeMode.asStateFlow()
+
+    private val _flockTarget = MutableStateFlow(prefs.getInt("flock_target", 0))
+    val flockTarget: StateFlow<Int> = _flockTarget.asStateFlow()
+
+    private val _flockHistory = MutableStateFlow(loadHistoryFromPrefs())
+    val flockHistory: StateFlow<List<FlockHistoryEntry>> = _flockHistory.asStateFlow()
+
+    private val _savingReplay = MutableStateFlow(false)
+    val savingReplay: StateFlow<Boolean> = _savingReplay.asStateFlow()
 
     private val _replayJob = MutableStateFlow<GateJobStatus?>(null)
     val replayJob: StateFlow<GateJobStatus?> = _replayJob.asStateFlow()
@@ -459,6 +481,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val res = client.countUploadedImage(base, pair.first, pair.second, useSahi, camId)
                 _lastPhotoCountResult.value = res
                 if (res.ok) {
+                    appendHistoryEntry(
+                        count = res.count,
+                        sourceKind = "photo",
+                        label = "صورة من الهاتف"
+                    )
                     client.fetchStatus(base)?.let { _status.value = it }
                     refreshEvents()
                     _toastMessage.value = "تم عدّ ${res.count} خروف من الصورة بنجاح"
@@ -504,6 +531,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val res = client.triggerOnDemandCount(base, camId, useSahi)
                 _toastMessage.value = if (res.ok) {
+                    appendHistoryEntry(
+                        count = res.count,
+                        sourceKind = "live",
+                        label = "لقطة الكاميرا"
+                    )
                     client.fetchStatus(base)?.let { _status.value = it }
                     refreshEvents()
                     "تم عدّ ${res.count} خروف بنجاح"
@@ -593,19 +625,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             var bmp: Bitmap? = null
             var ratio = 9f / 16f
+            var durationMs = 0L
             val retriever = MediaMetadataRetriever()
             try {
                 retriever.setDataSource(getApplication(), uri)
-                val raw = retriever.getFrameAtTime(200_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                    ?.toLongOrNull()
+                    ?.coerceAtLeast(0L)
+                    ?: 0L
+                val sampleUs = if (durationMs > 1500L) 1_000_000L else 200_000L
+                val raw = retriever.getFrameAtTime(sampleUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
                     ?: retriever.frameAtTime
                 if (raw != null) {
-                    val maxDim = 960
-                    bmp = if (raw.width > maxDim || raw.height > maxDim) {
-                        val sc = minOf(maxDim.toFloat() / raw.width, maxDim.toFloat() / raw.height)
-                        Bitmap.createScaledBitmap(raw, (raw.width * sc).toInt().coerceAtLeast(1), (raw.height * sc).toInt().coerceAtLeast(1), true)
-                    } else {
-                        raw
-                    }
+                    bmp = scaleBitmapDown(raw, 960)
                     if (bmp.width > 0 && bmp.height > 0) {
                         ratio = (bmp.width.toFloat() / bmp.height.toFloat()).coerceIn(0.45f, 2.2f)
                     }
@@ -617,8 +649,53 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 } catch (_: Exception) {
                 }
             }
-            _pendingGateVideo.value = PendingGateVideo(uri = uri, preview = bmp, aspectRatio = ratio)
+            _pendingGateVideo.value = PendingGateVideo(
+                uri = uri,
+                preview = bmp,
+                aspectRatio = ratio,
+                durationMs = durationMs
+            )
         }
+    }
+
+    fun updatePendingGatePreviewAt(timeMs: Long) {
+        val current = _pendingGateVideo.value ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val retriever = MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(getApplication(), current.uri)
+                val raw = retriever.getFrameAtTime(
+                    (timeMs * 1000L).coerceAtLeast(0L),
+                    MediaMetadataRetriever.OPTION_CLOSEST
+                ) ?: retriever.getFrameAtTime(
+                    (timeMs * 1000L).coerceAtLeast(0L),
+                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC
+                )
+                if (raw != null) {
+                    val scaled = scaleBitmapDown(raw, 960)
+                    if (_pendingGateVideo.value?.uri == current.uri) {
+                        _pendingGateVideo.value = _pendingGateVideo.value?.copy(preview = scaled)
+                    }
+                }
+            } catch (_: Exception) {
+            } finally {
+                try {
+                    retriever.release()
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    private fun scaleBitmapDown(raw: Bitmap, maxDim: Int): Bitmap {
+        if (raw.width <= maxDim && raw.height <= maxDim) return raw
+        val sc = minOf(maxDim.toFloat() / raw.width, maxDim.toFloat() / raw.height)
+        return Bitmap.createScaledBitmap(
+            raw,
+            (raw.width * sc).toInt().coerceAtLeast(1),
+            (raw.height * sc).toInt().coerceAtLeast(1),
+            true
+        )
     }
 
     fun dismissPendingGateVideo() {
@@ -715,8 +792,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                         refreshEvents()
                         _toastMessage.value = cur.message
-                        if (cur.status == "done" && cur.replayReady) {
-                            openGateReplay(cur)
+                        if (cur.status == "done") {
+                            appendHistoryEntry(
+                                count = cur.netEntered,
+                                sheepIn = cur.sheepIn,
+                                sheepOut = cur.sheepOut,
+                                sourceKind = "video",
+                                label = "فيديو الدخول (${cur.jobId.takeLast(4)})"
+                            )
+                            showGateDoneNotification(cur.message)
+                            if (cur.replayReady) {
+                                openGateReplay(cur)
+                            }
                         }
                         break
                     }
@@ -933,8 +1020,213 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _toastMessage.value = null
     }
 
+    fun setThemeMode(mode: AppThemeMode) {
+        _themeMode.value = mode
+        prefs.edit().putString("theme_mode", mode.name).apply()
+    }
+
+    fun cycleThemeMode() {
+        val next = when (_themeMode.value) {
+            AppThemeMode.AUTO -> AppThemeMode.LIGHT
+            AppThemeMode.LIGHT -> AppThemeMode.DARK
+            AppThemeMode.DARK -> AppThemeMode.AUTO
+        }
+        setThemeMode(next)
+    }
+
+    fun setFlockTarget(target: Int) {
+        val clean = target.coerceIn(0, 9999)
+        _flockTarget.value = clean
+        prefs.edit().putInt("flock_target", clean).apply()
+        _toastMessage.value = if (clean > 0) "تم تحديد هدف القطيع: $clean رأس" else "تم إلغاء هدف القطيع"
+    }
+
+    private fun loadHistoryFromPrefs(): List<FlockHistoryEntry> {
+        val raw = prefs.getString("flock_history", null) ?: return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            val list = ArrayList<FlockHistoryEntry>(arr.length())
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                list.add(
+                    FlockHistoryEntry(
+                        id = o.optString("id", "$i"),
+                        timestampMs = o.optLong("ts", 0L),
+                        count = o.optInt("count", 0),
+                        sheepIn = o.optInt("in", 0),
+                        sheepOut = o.optInt("out", 0),
+                        targetFlock = o.optInt("target", 0),
+                        sourceKind = o.optString("kind", "video"),
+                        label = o.optString("label", "")
+                    )
+                )
+            }
+            list
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun appendHistoryEntry(
+        count: Int,
+        sheepIn: Int = 0,
+        sheepOut: Int = 0,
+        sourceKind: String,
+        label: String
+    ) {
+        val entry = FlockHistoryEntry(
+            id = "${System.currentTimeMillis()}",
+            timestampMs = System.currentTimeMillis(),
+            count = count,
+            sheepIn = sheepIn,
+            sheepOut = sheepOut,
+            targetFlock = _flockTarget.value,
+            sourceKind = sourceKind,
+            label = label
+        )
+        val updated = (listOf(entry) + _flockHistory.value).take(20)
+        _flockHistory.value = updated
+        val arr = JSONArray()
+        updated.forEach { item ->
+            arr.put(
+                JSONObject()
+                    .put("id", item.id)
+                    .put("ts", item.timestampMs)
+                    .put("count", item.count)
+                    .put("in", item.sheepIn)
+                    .put("out", item.sheepOut)
+                    .put("target", item.targetFlock)
+                    .put("kind", item.sourceKind)
+                    .put("label", item.label)
+            )
+        }
+        prefs.edit().putString("flock_history", arr.toString()).apply()
+    }
+
+    fun clearFlockHistory() {
+        _flockHistory.value = emptyList()
+        prefs.edit().remove("flock_history").apply()
+        _toastMessage.value = "تم مسح سجل العدّ"
+    }
+
+    fun saveGateReplayToGallery(jobId: String) {
+        if (_savingReplay.value) return
+        val base = activeBaseUrl()
+        _savingReplay.value = true
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val bytes = client.downloadGateReplayBytes(base, jobId)
+                if (bytes == null || bytes.isEmpty()) {
+                    _toastMessage.value = "تعذّر تنزيل فيديو الإعادة"
+                    return@launch
+                }
+                val fileName = "BarnGuard_${jobId}.mp4"
+                val ctx = getApplication<Application>()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val values = ContentValues().apply {
+                        put(MediaStore.Video.Media.DISPLAY_NAME, fileName)
+                        put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                        put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/BarnGuard")
+                        put(MediaStore.Video.Media.IS_PENDING, 1)
+                    }
+                    val cr = ctx.contentResolver
+                    val uri = cr.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+                    if (uri != null) {
+                        cr.openOutputStream(uri)?.use { it.write(bytes) }
+                        values.clear()
+                        values.put(MediaStore.Video.Media.IS_PENDING, 0)
+                        cr.update(uri, values, null, null)
+                        _toastMessage.value = "تم حفظ الفيديو في المعرض ($fileName)"
+                    } else {
+                        _toastMessage.value = "تعذّر الحفظ في المعرض"
+                    }
+                } else {
+                    val out = File(ctx.getExternalFilesDir(Environment.DIRECTORY_MOVIES), fileName)
+                    out.parentFile?.mkdirs()
+                    out.writeBytes(bytes)
+                    _toastMessage.value = "تم حفظ الفيديو: ${out.name}"
+                }
+            } catch (e: Exception) {
+                _toastMessage.value = "خطأ أثناء حفظ الفيديو: ${e.message}"
+            } finally {
+                _savingReplay.value = false
+            }
+        }
+    }
+
+    fun saveSnapshotToGallery(bmp: Bitmap, tag: String = "snapshot") {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val ctx = getApplication<Application>()
+                val fileName = "BarnGuard_${tag}_${System.currentTimeMillis()}.jpg"
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val values = ContentValues().apply {
+                        put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+                        put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                        put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/BarnGuard")
+                        put(MediaStore.Images.Media.IS_PENDING, 1)
+                    }
+                    val cr = ctx.contentResolver
+                    val uri = cr.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                    if (uri != null) {
+                        cr.openOutputStream(uri)?.use { bmp.compress(Bitmap.CompressFormat.JPEG, 92, it) }
+                        values.clear()
+                        values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                        cr.update(uri, values, null, null)
+                        _toastMessage.value = "تم حفظ اللقطة في الصور"
+                    }
+                } else {
+                    val out = File(ctx.getExternalFilesDir(Environment.DIRECTORY_PICTURES), fileName)
+                    out.parentFile?.mkdirs()
+                    out.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 92, it) }
+                    _toastMessage.value = "تم حفظ اللقطة: ${out.name}"
+                }
+            } catch (e: Exception) {
+                _toastMessage.value = "تعذّر حفظ الصورة: ${e.message}"
+            }
+        }
+    }
+
+    fun shareSnapshotBitmap(bmp: Bitmap, caption: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val ctx = getApplication<Application>()
+                val out = File(ctx.cacheDir, "share_${System.currentTimeMillis()}.jpg")
+                out.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 92, it) }
+                val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", out)
+                val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = "image/jpeg"
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    putExtra(Intent.EXTRA_TEXT, caption)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                val chooser = Intent.createChooser(sendIntent, "مشاركة اللقطة").apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                ctx.startActivity(chooser)
+            } catch (e: Exception) {
+                _toastMessage.value = "تعذّر مشاركة الصورة: ${e.message}"
+            }
+        }
+    }
+
+    fun playQuickSirenBeep() {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val tg = ToneGenerator(AudioManager.STREAM_ALARM, 95)
+                repeat(3) {
+                    tg.startTone(ToneGenerator.TONE_CDMA_EMERGENCY_RINGBACK, 350)
+                    delay(450)
+                }
+                tg.release()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = getApplication<Application>().getSystemService(NotificationManager::class.java)
             val sound = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
                 ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
             val channel = NotificationChannel(
@@ -946,9 +1238,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 enableVibration(true)
                 setSound(sound, null)
             }
-            val nm = getApplication<Application>().getSystemService(NotificationManager::class.java)
             nm.createNotificationChannel(channel)
+
+            val doneCh = NotificationChannel(
+                DONE_CHANNEL_ID,
+                "نتائج عدّ الغنم",
+                NotificationManager.IMPORTANCE_DEFAULT
+            ).apply {
+                description = "إشعار عند انتهاء تحليل فيديو دخول الغنم"
+            }
+            nm.createNotificationChannel(doneCh)
         }
+    }
+
+    private fun showGateDoneNotification(message: String) {
+        val ctx = getApplication<Application>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                ctx,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) return
+        }
+        val notif = NotificationCompat.Builder(ctx, DONE_CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_menu_info_details)
+            .setContentTitle("اكتمل عدّ دخول الغنم")
+            .setContentText(message)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setAutoCancel(true)
+            .build()
+        NotificationManagerCompat.from(ctx).notify((System.currentTimeMillis() and 0x7FFFFFFF).toInt(), notif)
     }
 
     private fun showThiefNotification(message: String) {
@@ -979,6 +1298,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     companion object {
         private const val CHANNEL_ID = "sheep_guard_alerts"
+        private const val DONE_CHANNEL_ID = "sheep_guard_done"
         const val DEFAULT_RENDER_URL = "https://smart-barn-guard.onrender.com"
     }
 }

@@ -338,15 +338,27 @@ class ServerClient {
             jobId = o.optString("job_id", ""),
             status = o.optString("status", "idle"),
             progress = o.optInt("progress", 0),
+            framesDone = o.optInt("frames_done", 0),
+            framesTotal = o.optInt("frames_total", 0),
             sheepIn = o.optInt("sheep_in", 0),
             sheepOut = o.optInt("sheep_out", 0),
             netEntered = o.optInt("net_entered", 0),
             elapsedSec = o.optDouble("elapsed_sec", 0.0),
             bindCamera = o.optBoolean("bind_camera", false),
+            highAccuracy = o.optBoolean("high_accuracy", true),
             snapshotFilename = if (o.isNull("snapshot_filename")) null else o.optString("snapshot_filename").ifBlank { null },
             replayReady = o.optBoolean("replay_ready", false),
             message = o.optString("message", "")
         )
+    }
+
+    fun downloadGateReplayBytes(baseUrl: String, jobId: String): ByteArray? {
+        val url = "${normalizeBaseUrl(baseUrl)}/api/gate/jobs/$jobId/video"
+        val req = Request.Builder().url(url).get().build()
+        countClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return null
+            return resp.body?.bytes()
+        }
     }
 
     fun resetCameraCounts(baseUrl: String, camId: String): Boolean {
