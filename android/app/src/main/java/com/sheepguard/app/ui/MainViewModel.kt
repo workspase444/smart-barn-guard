@@ -241,6 +241,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var gateJobPoll: Job? = null
     private var onDeviceGateJob: Job? = null
     private var replayStreamJob: Job? = null
+    private var v380GuardJob: Job? = null
+    @Volatile private var lastServerEvents: List<GuardEvent> = emptyList()
+    private val localGuardEvents = loadLocalEventsFromPrefs().toMutableList()
 
     init {
         client.setAuthToken(_authToken.value)
@@ -248,6 +251,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         createNotificationChannel()
         initTts(application)
         applyServerStatusPreservingHero(_status.value)
+        updateEventsList(emptyList())
+        syncV380GuardLoop()
         reconnect()
         startAutoRefreshLoop()
     }
@@ -450,7 +455,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun applyServerStatusPreservingHero(st: ServerStatus) {
-        _status.value = mergeLocalV380Camera(st)
+        val merged = mergeLocalV380Camera(st)
+        val anyLocalIntruder = merged.cameras.any { it.id == "v380_local" && it.intruderActive }
+        _status.value = merged.copy(intruderActive = merged.intruderActive || anyLocalIntruder)
         if (st.liveSheep > 0) {
             persistDisplayCount(st.liveSheep, "كاميرا الزريبة")
         }
@@ -469,10 +476,91 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             .apply()
     }
 
-    private fun updateEventsList(evs: List<GuardEvent>) {
-        _events.value = evs
+    private fun updateEventsList(serverEvs: List<GuardEvent>) {
+        lastServerEvents = serverEvs
+        val merged = synchronized(localGuardEvents) {
+            (localGuardEvents + serverEvs)
+                .distinctBy { it.id to it.message }
+                .sortedByDescending { it.createdAt }
+                .take(80)
+        }
+        _events.value = merged
         val lastSeenId = prefs.getLong("last_seen_alert_id", 0L)
-        _unreadAlertsCount.value = evs.count { it.eventType == "thief_alert" && it.id > lastSeenId }
+        _unreadAlertsCount.value = merged.count { it.eventType == "thief_alert" && it.id > lastSeenId }
+    }
+
+    private fun loadLocalEventsFromPrefs(): List<GuardEvent> {
+        val raw = prefs.getString("local_guard_events", null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            val list = ArrayList<GuardEvent>(arr.length())
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val snap = o.optString("snapshot", "").takeIf { it.isNotBlank() }
+                list.add(
+                    GuardEvent(
+                        id = o.optLong("id", 0L),
+                        createdAt = o.optDouble("created_at", 0.0),
+                        eventType = o.optString("event_type", "info"),
+                        message = o.optString("message", ""),
+                        snapshotFilename = snap
+                    )
+                )
+            }
+            list
+        }.getOrDefault(emptyList())
+    }
+
+    private fun saveLocalEventsToPrefs() {
+        val snapshotCopy = synchronized(localGuardEvents) { localGuardEvents.take(30) }
+        val arr = JSONArray()
+        snapshotCopy.forEach { ev ->
+            arr.put(
+                JSONObject().apply {
+                    put("id", ev.id)
+                    put("created_at", ev.createdAt)
+                    put("event_type", ev.eventType)
+                    put("message", ev.message)
+                    put("snapshot", ev.snapshotFilename ?: "")
+                }
+            )
+        }
+        prefs.edit().putString("local_guard_events", arr.toString()).apply()
+    }
+
+    private fun recordLocalGuardEvent(eventType: String, message: String, snapshot: Bitmap? = null) {
+        val nowMs = System.currentTimeMillis()
+        var snapRef: String? = null
+        if (snapshot != null) {
+            runCatching {
+                val dir = File(getApplication<Application>().filesDir, "local_alerts").apply { mkdirs() }
+                val fname = "alert_$nowMs.jpg"
+                File(dir, fname).outputStream().use { out ->
+                    snapshot.compress(Bitmap.CompressFormat.JPEG, 88, out)
+                }
+                snapRef = "local:$fname"
+                // Keep disk clean: prune old local alert JPEGs beyond 30
+                dir.listFiles()
+                    ?.sortedByDescending { it.lastModified() }
+                    ?.drop(30)
+                    ?.forEach { it.delete() }
+            }
+        }
+        val ev = GuardEvent(
+            id = nowMs,
+            createdAt = nowMs / 1000.0,
+            eventType = eventType,
+            message = message,
+            snapshotFilename = snapRef
+        )
+        synchronized(localGuardEvents) {
+            localGuardEvents.add(0, ev)
+            if (localGuardEvents.size > 30) {
+                localGuardEvents.subList(30, localGuardEvents.size).clear()
+            }
+        }
+        saveLocalEventsToPrefs()
+        updateEventsList(lastServerEvents)
     }
 
     fun markAlertsSeen() {
@@ -546,15 +634,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toggleArmed() {
         val target = !_status.value.armed
+        _status.value = _status.value.copy(armed = target, intruderActive = if (target) _status.value.intruderActive else false)
+        syncV380GuardLoop()
+        recordLocalGuardEvent(
+            eventType = "info",
+            message = if (target) "تم تفعيل الحراسة الليلية" else "تم إيقاف الحراسة مؤقتاً"
+        )
         val base = activeBaseUrl()
+        if (base.isBlank()) return
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 if (client.setArmed(base, target)) {
-                    _status.value = _status.value.copy(armed = target)
                     refreshEvents()
                 }
-            } catch (e: Exception) {
-                _toastMessage.value = "فشل الاتصال بالسيرفر: ${e.message}"
+            } catch (_: Exception) {
+                // Local guard already toggled cleanly
             }
         }
     }
@@ -630,6 +724,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         _selectedCamId.value = "v380_local"
                         res.snapshot?.let { _liveFrame.value = it }
                         _status.value = mergeLocalV380Camera(_status.value)
+                        recordLocalGuardEvent("info", "تم ربط ${cfg.name} (${cfg.deviceId}) بنجاح", res.snapshot)
+                        syncV380GuardLoop()
                         _cameraTestResult.value = CameraTestResult(true, "v380://${cfg.ip}:${cfg.port}", res.message)
                         _toastMessage.value = "تم ربط كاميرا V380 بنجاح"
                     } else {
@@ -666,8 +762,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun toggleCameraArmed(camId: String, armed: Boolean) {
         if (camId == "v380_local") {
             _status.value = _status.value.copy(
-                cameras = _status.value.cameras.map { if (it.id == camId) it.copy(armed = armed) else it }
+                cameras = _status.value.cameras.map { if (it.id == camId) it.copy(armed = armed, intruderActive = if (armed) it.intruderActive else false) else it }
             )
+            syncV380GuardLoop()
             _toastMessage.value = if (armed) "تم تفعيل حراسة الكاميرا" else "تم إيقاف حراسة الكاميرا"
             return
         }
@@ -724,6 +821,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (camId == "v380_local") {
             saveV380Config(_v380Config.value.copy(role = role))
             _status.value = mergeLocalV380Camera(_status.value)
+            syncV380GuardLoop()
             _toastMessage.value = "تم تحديث دور الكاميرا"
             return
         }
@@ -745,6 +843,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (streamJob?.isActive == true && _selectedCamId.value == "v380_local") stopLiveStream()
             saveV380Config(_v380Config.value.copy(enabled = false))
             _status.value = mergeLocalV380Camera(_status.value)
+            syncV380GuardLoop()
             _selectedCamId.value = _status.value.cameras.firstOrNull()?.id ?: "cam_1"
             _toastMessage.value = "تم فصل كاميرا V380"
             return
@@ -1559,9 +1658,126 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     suspend fun loadSnapshot(filename: String): Bitmap? {
         return kotlinx.coroutines.withContext(Dispatchers.IO) {
             try {
+                if (filename.startsWith("local:")) {
+                    val file = File(File(getApplication<Application>().filesDir, "local_alerts"), filename.removePrefix("local:"))
+                    return@withContext if (file.exists()) BitmapFactory.decodeFile(file.absolutePath) else null
+                }
                 client.fetchSnapshot(activeBaseUrl(), filename)
             } catch (_: Exception) {
                 null
+            }
+        }
+    }
+
+    private fun drawPersonBoxes(bmp: Bitmap, persons: List<OnDeviceDetection>) {
+        if (persons.isEmpty()) return
+        val canvas = Canvas(bmp)
+        val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#FFEF4444")
+            strokeWidth = 5f
+            style = Paint.Style.STROKE
+        }
+        val tagBg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#DDEF4444")
+            style = Paint.Style.FILL
+        }
+        val txtPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = 26f
+            isFakeBoldText = true
+        }
+        persons.forEach { d ->
+            canvas.drawRect(d.left, d.top, d.right, d.bottom, strokePaint)
+            val label = "شخص ${(d.confidence * 100).toInt()}%"
+            val tw = txtPaint.measureText(label) + 14f
+            val ly = (d.top - 32f).coerceAtLeast(0f)
+            canvas.drawRect(d.left, ly, d.left + tw, ly + 32f, tagBg)
+            canvas.drawText(label, d.left + 7f, ly + 24f, txtPaint)
+        }
+    }
+
+    private fun processV380FrameDetections(raw: Bitmap, cfg: V380Config, includeSheep: Boolean): Bitmap {
+        val targetClasses = if (includeSheep) intArrayOf(0, 18) else intArrayOf(0)
+        val dets = onDeviceDetector.detect(
+            bitmap = raw,
+            sheepConf = 0.25f,
+            personConf = 0.40f,
+            iouThreshold = 0.55f,
+            targetClasses = targetClasses
+        )
+        val sheepDets = dets.filter { it.classId == 18 }
+        val personDets = dets.filter { it.classId == 0 }
+        val camState = _status.value.cameras.find { it.id == "v380_local" }
+        val guardEnabled = _status.value.armed && (camState?.armed ?: true) && (cfg.role == "thief" || cfg.role == "both")
+        val intruder = guardEnabled && personDets.isNotEmpty()
+
+        var displayBmp = raw
+        val drawDots = includeSheep && (camState?.pointMode != false) && sheepDets.isNotEmpty()
+        if (drawDots || (guardEnabled && personDets.isNotEmpty())) {
+            val annotated = raw.copy(Bitmap.Config.ARGB_8888, true)
+            if (drawDots) drawCountDots(annotated, sheepDets)
+            if (guardEnabled && personDets.isNotEmpty()) drawPersonBoxes(annotated, personDets)
+            displayBmp = annotated
+        }
+
+        val updatedCams = _status.value.cameras.map {
+            if (it.id == "v380_local") {
+                it.copy(
+                    liveSheep = if (includeSheep) sheepDets.size else it.liveSheep,
+                    intruderActive = intruder
+                )
+            } else {
+                it
+            }
+        }
+        val serverOnlyIntruder = updatedCams.any { it.id != "v380_local" && it.intruderActive }
+        _status.value = _status.value.copy(
+            cameras = updatedCams,
+            intruderActive = intruder || serverOnlyIntruder
+        )
+
+        val now = System.currentTimeMillis()
+        if (intruder && now - lastLocalThiefBeepMs >= 10_000L) {
+            lastLocalThiefBeepMs = now
+            recordLocalGuardEvent(
+                eventType = "thief_alert",
+                message = "تنبيه: تم رصد شخص أمام ${cfg.name}!",
+                snapshot = displayBmp
+            )
+            playQuickSirenBeep()
+            showThiefNotification("تنبيه أمني! تم رصد شخص أمام ${cfg.name}")
+            speakArabicNotice("تنبيه أمني! تم رصد شخص في الحظيرة")
+        }
+        return displayBmp
+    }
+
+    private fun syncV380GuardLoop() {
+        val cfg = _v380Config.value
+        val camState = _status.value.cameras.find { it.id == "v380_local" }
+        val shouldGuard = cfg.enabled &&
+            cfg.ip.isNotBlank() &&
+            cfg.deviceId > 0L &&
+            _status.value.armed &&
+            (camState?.armed ?: true) &&
+            (cfg.role == "thief" || cfg.role == "both")
+
+        if (!shouldGuard) {
+            v380GuardJob?.cancel()
+            v380GuardJob = null
+            return
+        }
+        if (v380GuardJob?.isActive == true) return
+        v380GuardJob = viewModelScope.launch(Dispatchers.IO) {
+            while (isActive) {
+                if (streamJob?.isActive != true) {
+                    runCatching {
+                        val res = V380Client.testAndCaptureFrame(_v380Config.value, highRes = false)
+                        res.snapshot?.let { bmp ->
+                            processV380FrameDetections(bmp, _v380Config.value, includeSheep = false)
+                        }
+                    }
+                }
+                delay(3500L)
             }
         }
     }
@@ -1581,34 +1797,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     onFrame = { raw ->
                         var displayBmp = raw
                         val now = System.currentTimeMillis()
-                        if (now - lastAiMs >= 1200L) {
+                        if (now - lastAiMs >= 1000L) {
                             lastAiMs = now
-                            val camState = _status.value.cameras.find { it.id == "v380_local" }
-                            val dets = onDeviceDetector.detect(
-                                bitmap = raw,
-                                sheepConf = 0.25f,
-                                personConf = 0.45f,
-                                iouThreshold = 0.55f,
-                                targetClasses = intArrayOf(0, 18)
-                            )
-                            val sheepCnt = dets.count { it.classId == 18 }
-                            val personDets = dets.filter { it.classId == 0 }
-                            val intruder = (camState?.armed ?: true) && cfg.role in listOf("thief", "both") && personDets.isNotEmpty()
-                            if (camState?.pointMode != false && dets.isNotEmpty()) {
-                                val annotated = raw.copy(Bitmap.Config.ARGB_8888, true)
-                                drawCountDots(annotated, dets.filter { it.classId == 18 })
-                                displayBmp = annotated
-                            }
-                            _status.value = _status.value.copy(
-                                cameras = _status.value.cameras.map {
-                                    if (it.id == "v380_local") it.copy(liveSheep = sheepCnt, intruderActive = intruder) else it
-                                }
-                            )
-                            if (intruder && now - lastLocalThiefBeepMs >= 10_000L) {
-                                lastLocalThiefBeepMs = now
-                                playQuickSirenBeep()
-                                showThiefNotification("رُصد شخص أمام كاميرا V380!")
-                            }
+                            displayBmp = processV380FrameDetections(raw, _v380Config.value, includeSheep = true)
                         }
                         _liveFrame.value = displayBmp
                     },
@@ -1965,6 +2156,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
+        v380GuardJob?.cancel()
         stopLiveStream()
         onDeviceGateJob?.cancel()
         gateJobPoll?.cancel()

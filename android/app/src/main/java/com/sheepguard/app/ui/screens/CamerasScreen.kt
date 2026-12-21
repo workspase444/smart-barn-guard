@@ -57,7 +57,7 @@ fun CamerasScreen(
     val v380Discovered by vm.v380Discovered.collectAsState()
 
     var wizardStep by remember { mutableIntStateOf(1) }
-    var chosenRole by remember { mutableStateOf("gate") }
+    var chosenRole by remember { mutableStateOf("both") }
     var camSourceType by remember { mutableStateOf("cctv") }
     var chosenBrandId by remember { mutableStateOf("v380_bulb") }
 
