@@ -271,8 +271,8 @@ def test_config_persistence_env_and_url():
             assert len(loaded.cameras) == 1
             assert loaded.cameras[0].video_source == "rtsp://1.2.3.4/cam"
             assert loaded.cameras[0].role == "thief"
-            derived = app_cfg_mod.resolve_modal_config_url("https://workspase444--count-sheep.us-east.modal.run")
-            assert derived == "https://workspase444--barn-config-sync.us-east.modal.run"
+            derived = app_cfg_mod.resolve_modal_config_url("https://example--count-sheep.us-east.modal.run")
+            assert derived == "https://example--barn-config-sync.us-east.modal.run"
         finally:
             os.environ.pop("CAMERAS_CONFIG_JSON", None)
             app_cfg_mod.CONFIG_PATH = orig_cfg

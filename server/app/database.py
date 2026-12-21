@@ -13,7 +13,7 @@ DB_PATH = DATA_DIR / "surveillance.db"
 
 
 class Database:
-    """Thread-safe lightweight SQLite storage for multi-camera events, counts, and devices."""
+    """Thread-safe lightweight SQLite storage for multi-camera events and counters."""
 
     def __init__(self, db_path: Path = DB_PATH) -> None:
         self.db_path = db_path
@@ -38,7 +38,6 @@ class Database:
                 )
                 """
             )
-            # Safe migration if upgrading from single-camera schema
             cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(events)").fetchall()}
             if "camera_id" not in cols:
                 self._conn.execute("ALTER TABLE events ADD COLUMN camera_id TEXT NOT NULL DEFAULT 'cam_1'")
@@ -48,16 +47,6 @@ class Database:
                 CREATE TABLE IF NOT EXISTS counters (
                     key TEXT PRIMARY KEY,
                     value INTEGER NOT NULL DEFAULT 0,
-                    updated_at REAL NOT NULL
-                )
-                """
-            )
-            self._conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS devices (
-                    token TEXT PRIMARY KEY,
-                    platform TEXT NOT NULL DEFAULT 'android',
-                    device_name TEXT,
                     updated_at REAL NOT NULL
                 )
                 """
@@ -95,6 +84,7 @@ class Database:
         event_type: Optional[str] = None,
         camera_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
+        safe_limit = max(1, min(200, int(limit)))
         clauses = []
         params: List[Any] = []
         if event_type:
@@ -104,7 +94,7 @@ class Database:
             clauses.append("camera_id = ?")
             params.append(camera_id)
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-        params.append(limit)
+        params.append(safe_limit)
 
         with self._lock:
             rows = self._conn.execute(
@@ -161,25 +151,3 @@ class Database:
         now = time.time()
         with self._lock, self._conn:
             self._conn.execute("UPDATE counters SET value = 0, updated_at = ?", (now,))
-
-    def register_device(self, token: str, platform: str = "android", device_name: str = "") -> None:
-        now = time.time()
-        with self._lock, self._conn:
-            self._conn.execute(
-                """
-                INSERT INTO devices(token, platform, device_name, updated_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(token) DO UPDATE SET
-                    platform=excluded.platform,
-                    device_name=excluded.device_name,
-                    updated_at=excluded.updated_at
-                """,
-                (token, platform, device_name, now),
-            )
-
-    def get_devices(self) -> List[Dict[str, Any]]:
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT token, platform, device_name, updated_at FROM devices"
-            ).fetchall()
-        return [dict(r) for r in rows]

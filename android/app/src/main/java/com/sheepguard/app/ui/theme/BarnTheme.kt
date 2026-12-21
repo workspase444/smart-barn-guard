@@ -86,10 +86,6 @@ object BarnMotion {
         dampingRatio = Spring.DampingRatioNoBouncy,
         stiffness = Spring.StiffnessMedium
     )
-    val softSpring = spring<Float>(
-        dampingRatio = 0.85f,
-        stiffness = Spring.StiffnessMediumLow
-    )
 }
 
 fun TextStyle.tabular(): TextStyle = copy(fontFeatureSettings = "tnum")

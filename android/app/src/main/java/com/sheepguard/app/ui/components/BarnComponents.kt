@@ -9,8 +9,13 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.LayoutDirection
+import java.text.SimpleDateFormat
+import java.util.Date
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -170,82 +175,96 @@ fun FlockTrendChart(
         }
 
         if (points.size >= 2) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(104.dp)
-            ) {
-                Canvas(modifier = Modifier.fillMaxSize().padding(horizontal = 8.dp, vertical = 10.dp)) {
-                    val w = size.width
-                    val h = size.height
-                    if (w <= 4f || h <= 4f) return@Canvas
+            // Render chart + labels identically in LTR so oldest (left) -> newest (right) align 1:1
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(108.dp)
+                ) {
+                    Canvas(modifier = Modifier.fillMaxSize().padding(horizontal = 10.dp, vertical = 12.dp)) {
+                        val w = size.width
+                        val h = size.height
+                        if (w <= 4f || h <= 4f) return@Canvas
 
-                    val stepX = w / (points.size - 1).toFloat()
+                        val stepX = w / (points.size - 1).toFloat()
 
-                    if (targetFlock > 0) {
-                        val ty = h - (targetFlock.toFloat() / maxCount.toFloat()).coerceIn(0f, 1f) * h
-                        drawLine(
-                            color = c.amber.copy(alpha = 0.75f),
-                            start = Offset(0f, ty),
-                            end = Offset(w, ty),
-                            strokeWidth = 2.dp.toPx(),
-                            pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 8f), 0f)
+                        if (targetFlock > 0) {
+                            val ty = h - (targetFlock.toFloat() / maxCount.toFloat()).coerceIn(0f, 1f) * h
+                            drawLine(
+                                color = c.amber.copy(alpha = 0.75f),
+                                start = Offset(0f, ty),
+                                end = Offset(w, ty),
+                                strokeWidth = 2.dp.toPx(),
+                                pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 8f), 0f)
+                            )
+                        }
+
+                        val coords = points.mapIndexed { idx, entry ->
+                            val x = idx * stepX
+                            val y = h - (entry.count.toFloat() / maxCount.toFloat()).coerceIn(0f, 1f) * h
+                            Offset(x, y)
+                        }
+
+                        val linePath = Path().apply {
+                            moveTo(coords.first().x, coords.first().y)
+                            for (i in 1 until coords.size) lineTo(coords[i].x, coords[i].y)
+                        }
+                        val areaPath = Path().apply {
+                            addPath(linePath)
+                            lineTo(coords.last().x, h)
+                            lineTo(coords.first().x, h)
+                            close()
+                        }
+                        drawPath(
+                            path = areaPath,
+                            brush = Brush.verticalGradient(
+                                colors = listOf(c.primary.copy(alpha = 0.24f), c.primary.copy(alpha = 0.02f)),
+                                startY = 0f,
+                                endY = h
+                            )
                         )
-                    }
-
-                    val coords = points.mapIndexed { idx, entry ->
-                        val x = idx * stepX
-                        val y = h - (entry.count.toFloat() / maxCount.toFloat()).coerceIn(0.05f, 1f) * h
-                        Offset(x, y)
-                    }
-
-                    val linePath = Path().apply {
-                        moveTo(coords.first().x, coords.first().y)
-                        for (i in 1 until coords.size) lineTo(coords[i].x, coords[i].y)
-                    }
-                    val areaPath = Path().apply {
-                        addPath(linePath)
-                        lineTo(coords.last().x, h)
-                        lineTo(coords.first().x, h)
-                        close()
-                    }
-                    drawPath(
-                        path = areaPath,
-                        brush = Brush.verticalGradient(
-                            colors = listOf(c.primary.copy(alpha = 0.24f), c.primary.copy(alpha = 0.02f)),
-                            startY = 0f,
-                            endY = h
+                        drawPath(
+                            path = linePath,
+                            color = c.primary,
+                            style = Stroke(width = 3.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
                         )
-                    )
-                    drawPath(
-                        path = linePath,
-                        color = c.primary,
-                        style = Stroke(width = 3.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
-                    )
 
-                    coords.forEachIndexed { idx, pt ->
-                        val entry = points[idx]
-                        val isDrop = targetFlock > 0 && entry.count < targetFlock
-                        val dotColor = if (isDrop) c.danger else c.primary
-                        drawCircle(color = c.card, radius = 6.dp.toPx(), center = pt)
-                        drawCircle(color = dotColor, radius = 4.2.dp.toPx(), center = pt)
+                        coords.forEachIndexed { idx, pt ->
+                            val entry = points[idx]
+                            val isDrop = targetFlock > 0 && entry.count < targetFlock
+                            val dotColor = if (isDrop) c.danger else c.primary
+                            drawCircle(color = c.card, radius = 6.dp.toPx(), center = pt)
+                            drawCircle(color = dotColor, radius = 4.2.dp.toPx(), center = pt)
+                        }
                     }
                 }
-            }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                points.forEach { item ->
-                    val isDrop = targetFlock > 0 && item.count < targetFlock
-                    Text(
-                        text = if (isDrop) "↓${item.count}" else "${item.count}",
-                        fontSize = 11.sp,
-                        fontWeight = if (isDrop) FontWeight.Bold else FontWeight.Medium,
-                        color = if (isDrop) c.danger else c.textMuted,
-                        style = LocalTextStyle.current.tabular()
-                    )
+                val timeFmt = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    points.forEach { item ->
+                        val isDrop = targetFlock > 0 && item.count < targetFlock
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                text = if (isDrop) "↓${item.count}" else "${item.count}",
+                                fontSize = 11.sp,
+                                fontWeight = if (isDrop) FontWeight.Bold else FontWeight.Medium,
+                                color = if (isDrop) c.danger else c.textMuted,
+                                style = LocalTextStyle.current.tabular()
+                            )
+                            if (item.timestampMs > 0L) {
+                                Text(
+                                    text = timeFmt.format(Date(item.timestampMs)),
+                                    fontSize = 9.sp,
+                                    color = c.textMuted.copy(alpha = 0.72f),
+                                    style = LocalTextStyle.current.tabular()
+                                )
+                            }
+                        }
+                    }
                 }
             }
         } else {
@@ -318,4 +337,17 @@ fun formatEtaRemaining(seconds: Int): String {
     } else {
         "المتبقي تقريباً: ${clean}ث"
     }
+}
+
+fun formatRelativeArabicTime(epochMillis: Long): String {
+    val diffSec = ((System.currentTimeMillis() - epochMillis) / 1000L).coerceAtLeast(0L)
+    if (diffSec < 60L) return "الآن"
+    val mins = diffSec / 60L
+    if (mins < 60L) return "منذ $mins د"
+    val hours = mins / 60L
+    val timeStr = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(epochMillis))
+    if (hours < 24L) return "منذ $hours س • $timeStr"
+    val days = hours / 24L
+    if (days == 1L) return "أمس • $timeStr"
+    return SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(epochMillis))
 }

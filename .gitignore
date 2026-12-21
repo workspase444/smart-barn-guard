@@ -16,15 +16,10 @@ server/data/config.json
 server/data/snapshots/
 server/data/videos/
 
-# Node & Android build outputs
-web/node_modules/
-mobile-rn/node_modules/
-mobile-rn/.expo/
-mobile-rn/android/.gradle/
-mobile-rn/android/app/build/
-mobile-rn/android/build/
+# Android build outputs & local SDK paths
 android/.gradle/
 android/app/build/
 android/build/
+android/local.properties
 *.apk
 *.aab

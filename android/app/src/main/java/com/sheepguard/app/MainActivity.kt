@@ -100,19 +100,27 @@ fun SheepGuardApp(vm: MainViewModel, themeMode: AppThemeMode) {
     val connected by vm.connected.collectAsState()
     val mode by vm.mode.collectAsState()
     val events by vm.events.collectAsState()
+    val unreadAlerts by vm.unreadAlertsCount.collectAsState()
     val toastMsg by vm.toastMessage.collectAsState()
     val counting by vm.countingOnDemand.collectAsState()
     val lastSyncTimeText by vm.lastSyncTimeText.collectAsState()
 
-    // 2 focused core tabs: 0 = العدّ (Counting), 1 = الحراسة (Guard & Alerts)
+    // 2 focused core tabs: 0 = العدّ (Counting), 1 = الحراسة والإنذار (Guard & Alerts)
     var selectedTab by remember { mutableIntStateOf(0) }
     var showSettingsSheet by remember { mutableStateOf(false) }
     var externalModalMode by remember { mutableStateOf<String?>(null) } // "live" | "wizard" | null
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                vm.refreshNow()
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    vm.refreshNow()
+                    if (externalModalMode == "live") vm.startLiveStream()
+                }
+                Lifecycle.Event.ON_PAUSE -> {
+                    vm.stopLiveStream()
+                }
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -175,7 +183,7 @@ fun SheepGuardApp(vm: MainViewModel, themeMode: AppThemeMode) {
                                 val base = if (mode == ConnectionMode.LOCAL) "متصل (Wi-Fi)" else "متصل بالإنترنت"
                                 if (lastSyncTimeText.isNotEmpty()) "$base • $lastSyncTimeText" else base
                             } else {
-                                "جاهز محلياً"
+                                "أوفلاين (ذكاء الهاتف جاهز)"
                             }
                             Text(
                                 text = connText,
@@ -228,7 +236,6 @@ fun SheepGuardApp(vm: MainViewModel, themeMode: AppThemeMode) {
                 tonalElevation = 0.dp,
                 windowInsets = NavigationBarDefaults.windowInsets
             ) {
-                val thiefUnread = events.count { it.eventType == "thief_alert" }
                 NavigationBarItem(
                     selected = selectedTab == 0,
                     onClick = { selectedTab = 0 },
@@ -246,6 +253,7 @@ fun SheepGuardApp(vm: MainViewModel, themeMode: AppThemeMode) {
                     selected = selectedTab == 1,
                     onClick = {
                         selectedTab = 1
+                        vm.markAlertsSeen()
                         vm.refreshEvents()
                     },
                     icon = {
@@ -253,10 +261,10 @@ fun SheepGuardApp(vm: MainViewModel, themeMode: AppThemeMode) {
                             BadgedBox(badge = { Badge(containerColor = c.danger) { Text("!") } }) {
                                 Icon(Icons.Rounded.Shield, contentDescription = "الحراسة", modifier = Modifier.size(22.dp))
                             }
-                        } else if (thiefUnread > 0) {
+                        } else if (unreadAlerts > 0) {
                             BadgedBox(badge = {
                                 Badge(containerColor = c.amber) {
-                                    Text(if (thiefUnread > 9) "9+" else "$thiefUnread", fontSize = 9.sp)
+                                    Text(if (unreadAlerts > 9) "9+" else "$unreadAlerts", fontSize = 9.sp)
                                 }
                             }) {
                                 Icon(Icons.Rounded.Shield, contentDescription = "الحراسة", modifier = Modifier.size(22.dp))
@@ -293,6 +301,7 @@ fun SheepGuardApp(vm: MainViewModel, themeMode: AppThemeMode) {
                         externalModalMode = "live"
                     },
                     onGoToGuard = {
+                        vm.markAlertsSeen()
                         vm.refreshEvents()
                         selectedTab = 1
                     },

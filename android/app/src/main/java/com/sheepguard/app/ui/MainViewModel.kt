@@ -4,11 +4,17 @@ import android.Manifest
 import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.media.AudioAttributes
 import android.media.AudioManager
 import android.media.MediaMetadataRetriever
 import android.media.RingtoneManager
@@ -18,12 +24,15 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.speech.tts.TextToSpeech
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.sheepguard.app.MainActivity
+import com.sheepguard.app.ai.OnDeviceDetection
 import com.sheepguard.app.ai.OnDeviceDetector
 import com.sheepguard.app.ai.OnDeviceGateProcessor
 import com.sheepguard.app.data.AppThemeMode
@@ -34,8 +43,8 @@ import com.sheepguard.app.data.FlockHistoryEntry
 import com.sheepguard.app.data.GateJobStatus
 import com.sheepguard.app.data.GuardEvent
 import com.sheepguard.app.data.NormPoint
-import com.sheepguard.app.data.OnDemandCountResult
 import com.sheepguard.app.data.PendingGateVideo
+import com.sheepguard.app.data.PhotoPreviewResult
 import com.sheepguard.app.data.ServerStatus
 import com.sheepguard.app.network.ServerClient
 import kotlinx.coroutines.Dispatchers
@@ -49,7 +58,10 @@ import kotlinx.coroutines.launch
 import okhttp3.WebSocket
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val prefs = application.getSharedPreferences("sheep_guard_prefs", Context.MODE_PRIVATE)
@@ -59,18 +71,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _useOnDeviceGate = MutableStateFlow(prefs.getBoolean("use_on_device_gate", true))
     val useOnDeviceGate: StateFlow<Boolean> = _useOnDeviceGate.asStateFlow()
 
-    private val _watchdogActive = MutableStateFlow(false)
-    val watchdogActive: StateFlow<Boolean> = _watchdogActive.asStateFlow()
+    private val _voiceReadoutEnabled = MutableStateFlow(prefs.getBoolean("voice_readout", true))
+    val voiceReadoutEnabled: StateFlow<Boolean> = _voiceReadoutEnabled.asStateFlow()
 
-    private val _watchdogPersonCount = MutableStateFlow(0)
-    val watchdogPersonCount: StateFlow<Int> = _watchdogPersonCount.asStateFlow()
-
-    private val _watchdogLastUploadAt = MutableStateFlow("")
-    val watchdogLastUploadAt: StateFlow<String> = _watchdogLastUploadAt.asStateFlow()
-
-    private var watchdogConsecutive = 0
-    private var watchdogLastSentMs = 0L
-    private var watchdogInFlight = false
+    private var ttsReady = false
+    private var ttsEngine: TextToSpeech? = null
 
     private val defaultLocalUrl = if (
         Build.FINGERPRINT.contains("generic", ignoreCase = true) ||
@@ -81,11 +86,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         "http://10.0.2.2:8000"
     } else {
-        "http://192.168.8.103:8000"
+        ""
     }
 
     private val _localUrl = MutableStateFlow(
-        prefs.getString("local_url", defaultLocalUrl).takeUnless { it.isNullOrBlank() } ?: defaultLocalUrl
+        prefs.getString("local_url", defaultLocalUrl) ?: defaultLocalUrl
     )
     val localUrl: StateFlow<String> = _localUrl.asStateFlow()
 
@@ -94,14 +99,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     )
     val remoteUrl: StateFlow<String> = _remoteUrl.asStateFlow()
 
+    private val _authToken = MutableStateFlow(prefs.getString("api_auth_token", "") ?: "")
+    val authToken: StateFlow<String> = _authToken.asStateFlow()
+
+    private val _ntfyUrl = MutableStateFlow(prefs.getString("ntfy_url", "") ?: "")
+    val ntfyUrl: StateFlow<String> = _ntfyUrl.asStateFlow()
+
+    private val _connectionTestStatus = MutableStateFlow<String?>(null)
+    val connectionTestStatus: StateFlow<String?> = _connectionTestStatus.asStateFlow()
+
     private val _countingOnDemand = MutableStateFlow(false)
     val countingOnDemand: StateFlow<Boolean> = _countingOnDemand.asStateFlow()
 
     private val _selectedCamId = MutableStateFlow("cam_1")
     val selectedCamId: StateFlow<String> = _selectedCamId.asStateFlow()
-
-    private val _lastPhotoCountResult = MutableStateFlow<OnDemandCountResult?>(null)
-    val lastPhotoCountResult: StateFlow<OnDemandCountResult?> = _lastPhotoCountResult.asStateFlow()
 
     private val _mode = MutableStateFlow(
         if (prefs.getString("mode", "REMOTE") == "LOCAL") ConnectionMode.LOCAL else ConnectionMode.REMOTE
@@ -116,6 +127,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _events = MutableStateFlow<List<GuardEvent>>(emptyList())
     val events: StateFlow<List<GuardEvent>> = _events.asStateFlow()
+
+    private val _unreadAlertsCount = MutableStateFlow(0)
+    val unreadAlertsCount: StateFlow<Int> = _unreadAlertsCount.asStateFlow()
 
     private val _cameraPresets = MutableStateFlow<List<CameraPreset>>(emptyList())
     val cameraPresets: StateFlow<List<CameraPreset>> = _cameraPresets.asStateFlow()
@@ -153,6 +167,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _pendingGateVideo = MutableStateFlow<PendingGateVideo?>(null)
     val pendingGateVideo: StateFlow<PendingGateVideo?> = _pendingGateVideo.asStateFlow()
 
+    private val _photoPreview = MutableStateFlow<PhotoPreviewResult?>(null)
+    val photoPreview: StateFlow<PhotoPreviewResult?> = _photoPreview.asStateFlow()
+
     private val _themeMode = MutableStateFlow(
         runCatching { AppThemeMode.valueOf(prefs.getString("theme_mode", "AUTO") ?: "AUTO") }
             .getOrDefault(AppThemeMode.AUTO)
@@ -162,8 +179,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _flockTarget = MutableStateFlow(prefs.getInt("flock_target", 0))
     val flockTarget: StateFlow<Int> = _flockTarget.asStateFlow()
 
+    private val _sessionTag = MutableStateFlow(prefs.getString("session_tag", "مساء") ?: "مساء")
+    val sessionTag: StateFlow<String> = _sessionTag.asStateFlow()
+
     private val _flockHistory = MutableStateFlow(loadHistoryFromPrefs())
     val flockHistory: StateFlow<List<FlockHistoryEntry>> = _flockHistory.asStateFlow()
+
+    // Persisted Hero count so server polling (0 when idle) never wipes out phone/last count!
+    private val _displayFlockCount = MutableStateFlow(
+        prefs.getInt("last_display_count", _flockHistory.value.firstOrNull()?.count ?: 0)
+    )
+    val displayFlockCount: StateFlow<Int> = _displayFlockCount.asStateFlow()
+
+    private val _displayCountSource = MutableStateFlow(
+        prefs.getString("last_display_source", null)
+            ?: if (_useOnDeviceGate.value) "ذكاء بالهاتف" else "سحابي"
+    )
+    val displayCountSource: StateFlow<String> = _displayCountSource.asStateFlow()
+
+    private val _displayCountTimeMs = MutableStateFlow(
+        prefs.getLong("last_display_time_ms", _flockHistory.value.firstOrNull()?.timestampMs ?: 0L)
+    )
+    val displayCountTimeMs: StateFlow<Long> = _displayCountTimeMs.asStateFlow()
 
     private val _savingReplay = MutableStateFlow(false)
     val savingReplay: StateFlow<Boolean> = _savingReplay.asStateFlow()
@@ -180,48 +217,128 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _replaySlow = MutableStateFlow(false)
     val replaySlow: StateFlow<Boolean> = _replaySlow.asStateFlow()
 
+    private val wsGeneration = AtomicInteger(0)
     private var webSocket: WebSocket? = null
     private var streamJob: Job? = null
     private var reconnectJob: Job? = null
     private var autoRefreshJob: Job? = null
     private var recTimerJob: Job? = null
     private var gateJobPoll: Job? = null
+    private var onDeviceGateJob: Job? = null
     private var replayStreamJob: Job? = null
 
     init {
+        client.setAuthToken(_authToken.value)
+        cleanupOldTempFiles()
         createNotificationChannel()
+        initTts(application)
         reconnect()
         startAutoRefreshLoop()
     }
 
+    private fun initTts(ctx: Context) {
+        runCatching {
+            ttsEngine = TextToSpeech(ctx) { st ->
+                if (st == TextToSpeech.SUCCESS) {
+                    runCatching { ttsEngine?.language = Locale("ar") }
+                    ttsReady = true
+                }
+            }
+        }
+    }
+
+    fun speakArabicNotice(text: String) {
+        if (!_voiceReadoutEnabled.value || !ttsReady) return
+        runCatching {
+            ttsEngine?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "sg_${System.currentTimeMillis()}")
+        }
+    }
+
+    fun setVoiceReadoutEnabled(enabled: Boolean) {
+        _voiceReadoutEnabled.value = enabled
+        prefs.edit().putBoolean("voice_readout", enabled).apply()
+    }
+
+    private fun cleanupOldTempFiles() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val cache = getApplication<Application>().cacheDir
+            val cutoff = System.currentTimeMillis() - 6L * 3600_000L
+            cache.listFiles()?.forEach { f ->
+                if (f.isFile && (f.name.startsWith("gate_") || f.name.startsWith("share_") || f.name.startsWith("photo_")) && f.lastModified() < cutoff) {
+                    f.delete()
+                }
+            }
+        }
+    }
+
     fun activeBaseUrl(): String {
         val chosen = if (_mode.value == ConnectionMode.REMOTE) _remoteUrl.value else _localUrl.value
-        return chosen.ifBlank { _localUrl.value }
+        return chosen.ifBlank { _remoteUrl.value.ifBlank { _localUrl.value } }
     }
 
-    fun saveConnection(local: String, remote: String, newMode: ConnectionMode) {
-        _localUrl.value = local.trim().ifBlank { defaultLocalUrl }
-        _remoteUrl.value = remote.trim().ifBlank { DEFAULT_RENDER_URL }
+    fun saveConnection(local: String, remote: String, newMode: ConnectionMode, token: String = _authToken.value) {
+        val cleanLocal = local.trim()
+        val cleanRemote = remote.trim().ifBlank { DEFAULT_RENDER_URL }
+        val cleanTok = token.trim()
+        _localUrl.value = cleanLocal
+        _remoteUrl.value = cleanRemote
+        _authToken.value = cleanTok
         _mode.value = newMode
+        client.setAuthToken(cleanTok)
         prefs.edit()
-            .putString("local_url", _localUrl.value)
-            .putString("remote_url", _remoteUrl.value)
+            .putString("local_url", cleanLocal)
+            .putString("remote_url", cleanRemote)
+            .putString("api_auth_token", cleanTok)
             .putString("mode", newMode.name)
             .apply()
+        _toastMessage.value = "تم حفظ إعدادات السيرفر والأمان"
         reconnect()
     }
 
-    fun switchMode(newMode: ConnectionMode) {
-        if (newMode == ConnectionMode.REMOTE && _remoteUrl.value.isBlank()) {
-            _toastMessage.value = "أدخل رابط الإنترنت (VPS / Tunnel) أولاً من تبويب الكاميرات والإعدادات"
+    fun testConnectionUrl(urlInput: String, tokenInput: String) {
+        val cleanUrl = urlInput.trim()
+        if (cleanUrl.isBlank()) {
+            _connectionTestStatus.value = "أدخل رابط السيرفر أولاً"
             return
         }
-        _mode.value = newMode
-        prefs.edit().putString("mode", newMode.name).apply()
-        reconnect()
+        _connectionTestStatus.value = "جاري الاختبار..."
+        viewModelScope.launch(Dispatchers.IO) {
+            client.setAuthToken(tokenInput.trim())
+            val res = runCatching { client.testConnection(cleanUrl) }
+                .getOrElse { false to "تعذّر الوصول: ${it.message}" }
+            client.setAuthToken(_authToken.value)
+            _connectionTestStatus.value = res.second
+        }
+    }
+
+    fun loadServerConfigMeta() {
+        val base = activeBaseUrl()
+        if (base.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { client.fetchConfigMeta(base) }.getOrNull()?.let { meta ->
+                if (meta.ntfyTopicUrl.isNotBlank()) {
+                    _ntfyUrl.value = meta.ntfyTopicUrl
+                    prefs.edit().putString("ntfy_url", meta.ntfyTopicUrl).apply()
+                }
+            }
+        }
+    }
+
+    fun saveNtfyTopic(url: String) {
+        val clean = url.trim()
+        _ntfyUrl.value = clean
+        prefs.edit().putString("ntfy_url", clean).apply()
+        val base = activeBaseUrl()
+        if (base.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = runCatching { client.updateNtfyTopicUrl(base, clean) }
+                .getOrElse { false to "تعذّر الحفظ: ${it.message}" }
+            _toastMessage.value = res.second
+        }
     }
 
     fun reconnect() {
+        val gen = wsGeneration.incrementAndGet()
         reconnectJob?.cancel()
         webSocket?.close(1000, "reconnecting")
         webSocket = null
@@ -230,29 +347,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (base.isBlank()) return
 
         viewModelScope.launch(Dispatchers.IO) {
+            if (gen != wsGeneration.get()) return@launch
             try {
                 client.fetchStatus(base)?.let { st ->
-                    val resolved = syncOrRestoreCameras(base, st)
-                    _status.value = resolved
+                    applyServerStatusPreservingHero(st)
                     _connected.value = true
                     markSyncedNow()
                 }
-                _events.value = client.fetchEvents(base)
+                val evs = client.fetchEvents(base)
+                updateEventsList(evs)
                 _cameraPresets.value = client.fetchCameraPresets(base)
             } catch (_: Exception) {
             }
 
+            if (gen != wsGeneration.get()) return@launch
             webSocket = client.connectWebSocket(
                 baseUrl = base,
                 onStatus = { s ->
-                    _status.value = s
+                    applyServerStatusPreservingHero(s)
                     markSyncedNow()
                 },
                 onThiefAlert = { msg, _ ->
                     showThiefNotification(msg)
+                    playQuickSirenBeep()
+                    speakArabicNotice("تنبيه أمني! تم رصد شخص في الحظيرة")
                     refreshEvents()
                 },
                 onConnectionChanged = { ok ->
+                    if (gen != wsGeneration.get()) return@connectWebSocket
                     _connected.value = ok
                     if (ok) markSyncedNow() else scheduleReconnect()
                 }
@@ -260,8 +382,43 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun applyServerStatusPreservingHero(st: ServerStatus) {
+        _status.value = st
+        if (st.liveSheep > 0) {
+            persistDisplayCount(st.liveSheep, "كاميرا الزريبة")
+        }
+    }
+
+    private fun persistDisplayCount(count: Int, sourceLabel: String) {
+        val clean = count.coerceAtLeast(0)
+        val now = System.currentTimeMillis()
+        _displayFlockCount.value = clean
+        _displayCountSource.value = sourceLabel
+        _displayCountTimeMs.value = now
+        prefs.edit()
+            .putInt("last_display_count", clean)
+            .putString("last_display_source", sourceLabel)
+            .putLong("last_display_time_ms", now)
+            .apply()
+    }
+
+    private fun updateEventsList(evs: List<GuardEvent>) {
+        _events.value = evs
+        val lastSeenId = prefs.getLong("last_seen_alert_id", 0L)
+        _unreadAlertsCount.value = evs.count { it.eventType == "thief_alert" && it.id > lastSeenId }
+    }
+
+    fun markAlertsSeen() {
+        val maxId = _events.value.maxOfOrNull { it.id } ?: return
+        val prev = prefs.getLong("last_seen_alert_id", 0L)
+        if (maxId > prev) {
+            prefs.edit().putLong("last_seen_alert_id", maxId).apply()
+        }
+        _unreadAlertsCount.value = 0
+    }
+
     private fun markSyncedNow() {
-        val fmt = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault())
+        val fmt = java.text.SimpleDateFormat("HH:mm:ss", Locale.getDefault())
         _lastSyncTimeText.value = fmt.format(java.util.Date())
     }
 
@@ -277,11 +434,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 client.fetchStatus(base)?.let { st ->
-                    _status.value = st
+                    applyServerStatusPreservingHero(st)
                     _connected.value = true
                     markSyncedNow()
                 }
-                _events.value = client.fetchEvents(base)
+                updateEventsList(client.fetchEvents(base))
             } catch (_: Exception) {
             }
         }
@@ -297,11 +454,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     if (base.isNotBlank()) {
                         try {
                             client.fetchStatus(base)?.let { st ->
-                                _status.value = st
+                                applyServerStatusPreservingHero(st)
                                 _connected.value = true
                                 markSyncedNow()
                             }
-                            _events.value = client.fetchEvents(base)
+                            updateEventsList(client.fetchEvents(base))
                         } catch (_: Exception) {
                         }
                     }
@@ -313,7 +470,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun scheduleReconnect() {
         if (reconnectJob?.isActive == true) return
         reconnectJob = viewModelScope.launch(Dispatchers.IO) {
-            delay(3000)
+            delay(3500)
             if (!_connected.value) {
                 reconnect()
             }
@@ -336,7 +493,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setCountingMode(
-        detectorBackend: String? = null,
         denseFlockMode: Boolean? = null,
         pointMode: Boolean? = null,
         roiYMin: Double? = null
@@ -344,24 +500,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val base = activeBaseUrl()
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                client.updateMode(base, detectorBackend, denseFlockMode, pointMode, roiYMin)?.let {
-                    _status.value = it
+                client.updateMode(base, denseFlockMode, pointMode, roiYMin)?.let {
+                    applyServerStatusPreservingHero(it)
                 }
             } catch (e: Exception) {
                 _toastMessage.value = "تعذّر تحديث الوضع: ${e.message}"
-            }
-        }
-    }
-
-    fun resetCounts() {
-        val base = activeBaseUrl()
-        viewModelScope.launch(Dispatchers.IO) {
-            try {
-                if (client.resetCounts(base)) {
-                    _toastMessage.value = "تم تصفير عدّاد البوابة"
-                }
-            } catch (e: Exception) {
-                _toastMessage.value = "خطأ: ${e.message}"
             }
         }
     }
@@ -391,10 +534,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 _cameraTestResult.value = res
                 if (res.ok && applyImmediately) {
-                    client.fetchStatus(base)?.let { st ->
-                        _status.value = st
-                        cacheCamerasIfConfigured(base, st)
-                    }
+                    client.fetchStatus(base)?.let { st -> applyServerStatusPreservingHero(st) }
                     _toastMessage.value = "تم ربط الكاميرا وتشغيل المراقبة"
                 }
             } catch (e: Exception) {
@@ -410,10 +550,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 if (client.setCameraArmed(base, camId, armed)) {
-                    client.fetchStatus(base)?.let { st ->
-                        _status.value = st
-                        cacheCamerasIfConfigured(base, st)
-                    }
+                    client.fetchStatus(base)?.let { applyServerStatusPreservingHero(it) }
                     refreshEvents()
                     _toastMessage.value = if (armed) "تم تفعيل حراسة الكاميرا" else "تم إيقاف حراسة الكاميرا"
                 }
@@ -428,10 +565,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 if (client.updateCameraMode(base, camId, denseFlockMode, pointMode)) {
-                    client.fetchStatus(base)?.let { st ->
-                        _status.value = st
-                        cacheCamerasIfConfigured(base, st)
-                    }
+                    client.fetchStatus(base)?.let { applyServerStatusPreservingHero(it) }
                 }
             } catch (e: Exception) {
                 _toastMessage.value = "خطأ: ${e.message}"
@@ -444,11 +578,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 if (client.resetCameraCounts(base, camId)) {
-                    client.fetchStatus(base)?.let { _status.value = it }
+                    client.fetchStatus(base)?.let { applyServerStatusPreservingHero(it) }
                     _toastMessage.value = "تم تصفير عدّاد الكاميرا"
                 }
             } catch (e: Exception) {
                 _toastMessage.value = "خطأ: ${e.message}"
+            }
+        }
+    }
+
+    fun setCameraRole(camId: String, role: String) {
+        val base = activeBaseUrl()
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                if (client.updateCameraRole(base, camId, role)) {
+                    client.fetchStatus(base)?.let { applyServerStatusPreservingHero(it) }
+                    _toastMessage.value = "تم تحديث دور الكاميرا"
+                }
+            } catch (e: Exception) {
+                _toastMessage.value = "خطأ: ${e.message}"
+            }
+        }
+    }
+
+    fun deleteCamera(camId: String) {
+        val base = activeBaseUrl()
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                if (client.deleteCamera(base, camId)) {
+                    client.fetchStatus(base)?.let { applyServerStatusPreservingHero(it) }
+                    _toastMessage.value = "تم حذف الكاميرا"
+                } else {
+                    _toastMessage.value = "لا يمكن حذف آخر كاميرا"
+                }
+            } catch (e: Exception) {
+                _toastMessage.value = "تعذّر الحذف: ${e.message}"
             }
         }
     }
@@ -459,10 +623,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val ok = client.saveCameraZones(base, camId, gateStart, gateEnd, roiPolygon)
                 if (ok) {
-                    client.fetchStatus(base)?.let { st ->
-                        _status.value = st
-                        cacheCamerasIfConfigured(base, st)
-                    }
+                    client.fetchStatus(base)?.let { applyServerStatusPreservingHero(it) }
                     _toastMessage.value = "تم حفظ حدود الحراسة وخط البوابة"
                 } else {
                     _toastMessage.value = "تعذّر حفظ الحدود"
@@ -486,36 +647,137 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return bytes to fileName
     }
 
-    fun countImageFromPhoneUri(uri: Uri, useSahi: Boolean = true, camId: String? = "cam_1") {
-        val base = activeBaseUrl()
-        if (base.isBlank()) return
+    private fun resolveDisplayName(uri: Uri, fallback: String): String {
+        val cr = getApplication<Application>().contentResolver
+        cr.query(uri, null, null, null, null)?.use { cursor ->
+            val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (idx >= 0 && cursor.moveToFirst()) {
+                return cursor.getString(idx) ?: fallback
+            }
+        }
+        return fallback
+    }
+
+    // Instant On-Device Photo Preview Count (works offline too!) + Optional Modal Cloud SAHI Upgrade
+    fun countImageFromPhoneUri(uri: Uri, useSahi: Boolean = true, camId: String? = null) {
         _countingOnDemand.value = true
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val pair = readUriBytesAndName(uri)
-                if (pair == null) {
-                    _toastMessage.value = "تعذّر قراءة الصورة من الهاتف"
+                val cr = getApplication<Application>().contentResolver
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                cr.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+                val maxSide = maxOf(bounds.outWidth, bounds.outHeight).coerceAtLeast(1)
+                var sample = 1
+                while (maxSide / sample > 1280) sample *= 2
+                val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+                val rawBmp = cr.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+                if (rawBmp == null) {
+                    _toastMessage.value = "تعذّر قراءة الصورة"
                     return@launch
                 }
-                val res = client.countUploadedImage(base, pair.first, pair.second, useSahi, camId)
-                _lastPhotoCountResult.value = res
-                if (res.ok) {
-                    appendHistoryEntry(
-                        count = res.count,
-                        sourceKind = "photo",
-                        label = "صورة من الهاتف"
-                    )
-                    client.fetchStatus(base)?.let { _status.value = it }
-                    refreshEvents()
-                    _toastMessage.value = "تم عدّ ${res.count} خروف من الصورة بنجاح"
-                } else {
-                    _toastMessage.value = "تعذّر العدّ: ${res.message}"
+
+                val dets = onDeviceDetector.detect(
+                    bitmap = rawBmp,
+                    sheepConf = 0.20f,
+                    personConf = 0.40f,
+                    iouThreshold = 0.55f,
+                    targetClasses = intArrayOf(18)
+                )
+                val annotated = rawBmp.copy(Bitmap.Config.ARGB_8888, true)
+                rawBmp.recycle()
+                drawCountDots(annotated, dets)
+
+                _photoPreview.value = PhotoPreviewResult(
+                    uri = uri,
+                    localCount = dets.size,
+                    annotatedBitmap = annotated,
+                    cloudCount = null,
+                    upgradingCloud = useSahi && _connected.value
+                )
+
+                // If internet connected and SAHI requested, auto-upgrade via Modal GPU for +100 dense flocks!
+                if (useSahi && _connected.value) {
+                    upgradePhotoPreviewToCloud()
                 }
             } catch (e: Exception) {
                 _toastMessage.value = "خطأ في عدّ الصورة: ${e.message}"
             } finally {
                 _countingOnDemand.value = false
             }
+        }
+    }
+
+    fun upgradePhotoPreviewToCloud() {
+        val current = _photoPreview.value ?: return
+        val base = activeBaseUrl()
+        if (base.isBlank()) return
+        _photoPreview.value = current.copy(upgradingCloud = true, note = "")
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val pair = readUriBytesAndName(current.uri)
+                if (pair == null) {
+                    _photoPreview.value = _photoPreview.value?.copy(upgradingCloud = false, note = "تعذّرت قراءة ملف الصورة")
+                    return@launch
+                }
+                val roi = _status.value.roiYMin
+                val res = client.countUploadedImage(base, pair.first, pair.second, useSahi = true, roiYMin = roi, camId = null)
+                if (res.ok) {
+                    _photoPreview.value = _photoPreview.value?.copy(
+                        cloudCount = res.count,
+                        upgradingCloud = false,
+                        note = ""
+                    )
+                } else {
+                    _photoPreview.value = _photoPreview.value?.copy(
+                        upgradingCloud = false,
+                        note = "بقي العدد المحلي (${res.message})"
+                    )
+                }
+            } catch (e: Exception) {
+                _photoPreview.value = _photoPreview.value?.copy(
+                    upgradingCloud = false,
+                    note = "السحابة غير متاحة الآن — استعمل النتيجة المحلية"
+                )
+            }
+        }
+    }
+
+    fun commitPhotoPreviewCount() {
+        val p = _photoPreview.value ?: return
+        val count = p.cloudCount ?: p.localCount
+        val srcLabel = if (p.cloudCount != null) "سحابة SAHI" else "ذكاء بالهاتف"
+        _photoPreview.value = null
+        persistDisplayCount(count, srcLabel)
+        appendHistoryEntry(
+            count = count,
+            sourceKind = "photo",
+            label = if (p.cloudCount != null) "صورة بالسحابة SAHI" else "صورة سريعة على الهاتف"
+        )
+        announceCountResult(count)
+        _toastMessage.value = "تم اعتماد العدد: $count خروف"
+    }
+
+    fun dismissPhotoPreview() {
+        _photoPreview.value = null
+    }
+
+    private fun drawCountDots(bmp: Bitmap, dets: List<OnDeviceDetection>) {
+        val canvas = Canvas(bmp)
+        val radius = (minOf(bmp.width, bmp.height) * 0.015f).coerceIn(7f, 16f)
+        val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(34, 197, 94)
+            style = Paint.Style.FILL
+        }
+        val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            strokeWidth = 2.5f
+            style = Paint.Style.STROKE
+        }
+        dets.forEach { d ->
+            val cx = (d.left + d.right) * 0.5f
+            val cy = d.top + (d.bottom - d.top) * 0.42f
+            canvas.drawCircle(cx, cy, radius, fillPaint)
+            canvas.drawCircle(cx, cy, radius, ringPaint)
         }
     }
 
@@ -531,7 +793,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 val ok = client.uploadCameraMedia(base, camId, pair.first, pair.second)
                 if (ok) {
-                    client.fetchStatus(base)?.let { _status.value = it }
+                    client.fetchStatus(base)?.let { applyServerStatusPreservingHero(it) }
                     _toastMessage.value = "تم رفع وتشغيل الملف على الكاميرا"
                 } else {
                     _toastMessage.value = "فشل رفع الملف"
@@ -550,12 +812,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val res = client.triggerOnDemandCount(base, camId, useSahi)
                 _toastMessage.value = if (res.ok) {
+                    persistDisplayCount(res.count, "سحابة SAHI")
                     appendHistoryEntry(
                         count = res.count,
                         sourceKind = "live",
-                        label = "لقطة الكاميرا"
+                        label = "لقطة الكاميرا (SAHI)"
                     )
-                    client.fetchStatus(base)?.let { _status.value = it }
+                    announceCountResult(res.count)
+                    client.fetchStatus(base)?.let { applyServerStatusPreservingHero(it) }
                     refreshEvents()
                     "تم عدّ ${res.count} خروف بنجاح"
                 } else {
@@ -569,23 +833,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _toastMessage.value = "خطأ أثناء عدّ الأغنام: ${e.message}"
             } finally {
                 _countingOnDemand.value = false
-            }
-        }
-    }
-
-    fun setCameraRole(camId: String, role: String) {
-        val base = activeBaseUrl()
-        viewModelScope.launch(Dispatchers.IO) {
-            try {
-                if (client.updateCameraRole(base, camId, role)) {
-                    client.fetchStatus(base)?.let { st ->
-                        _status.value = st
-                        cacheCamerasIfConfigured(base, st)
-                    }
-                    _toastMessage.value = "تم تحديث دور الكاميرا"
-                }
-            } catch (e: Exception) {
-                _toastMessage.value = "خطأ: ${e.message}"
             }
         }
     }
@@ -623,8 +870,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val targetCam = camId ?: _status.value.cameras.firstOrNull { it.recordingActive }?.id
             ?: _status.value.cameras.firstOrNull { it.videoSource.isNotBlank() }?.id
             ?: "cam_1"
-        _gateRecordingActive.value = false
-        recTimerJob?.cancel()
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val job = client.stopCameraRecording(base, targetCam)
@@ -632,6 +877,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _toastMessage.value = "تعذّر إنهاء التسجيل أو الفيديو قصير جداً"
                     return@launch
                 }
+                _gateRecordingActive.value = false
+                recTimerJob?.cancel()
                 _activeGateJob.value = job
                 pollGateJob(job.jobId)
             } catch (e: Exception) {
@@ -657,16 +904,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     ?: retriever.frameAtTime
                 if (raw != null) {
                     bmp = scaleBitmapDown(raw, 960)
+                    if (bmp != raw) raw.recycle()
                     if (bmp.width > 0 && bmp.height > 0) {
                         ratio = (bmp.width.toFloat() / bmp.height.toFloat()).coerceIn(0.45f, 2.2f)
                     }
                 }
             } catch (_: Exception) {
             } finally {
-                try {
-                    retriever.release()
-                } catch (_: Exception) {
-                }
+                runCatching { retriever.release() }
             }
             _pendingGateVideo.value = PendingGateVideo(
                 uri = uri,
@@ -692,16 +937,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 if (raw != null) {
                     val scaled = scaleBitmapDown(raw, 960)
+                    if (scaled != raw) raw.recycle()
                     if (_pendingGateVideo.value?.uri == current.uri) {
                         _pendingGateVideo.value = _pendingGateVideo.value?.copy(preview = scaled)
                     }
                 }
             } catch (_: Exception) {
             } finally {
-                try {
-                    retriever.release()
-                } catch (_: Exception) {
-                }
+                runCatching { retriever.release() }
             }
         }
     }
@@ -752,6 +995,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun cancelActiveGateJob() {
+        onDeviceGateJob?.cancel()
+        onDeviceGateJob = null
+        gateJobPoll?.cancel()
+        gateJobPoll = null
+        _activeGateJob.value = null
+        _toastMessage.value = "تم إلغاء عدّ الفيديو"
+    }
+
     private fun runOnDeviceGateCount(
         uri: Uri,
         gateStart: NormPoint,
@@ -761,7 +1013,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         highAccuracy: Boolean
     ) {
         gateJobPoll?.cancel()
-        viewModelScope.launch(Dispatchers.IO) {
+        onDeviceGateJob?.cancel()
+        onDeviceGateJob = viewModelScope.launch(Dispatchers.IO) {
             _activeGateJob.value = GateJobStatus(
                 jobId = "local_init",
                 status = "running",
@@ -779,7 +1032,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 inDirection = inDirection,
                 oneWay = oneWay,
                 highAccuracy = highAccuracy,
+                isCancelled = { !isActive },
                 onProgress = { done, total, sIn, sOut, elapsed ->
+                    if (!isActive) return@processVideoUri
                     val net = maxOf(0, sIn - sOut)
                     val pct = if (total > 0) ((done * 100) / total).coerceIn(3, 99) else 50
                     _activeGateJob.value = GateJobStatus(
@@ -798,6 +1053,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
             )
+            if (!isActive) return@launch
             if (res == null) {
                 _activeGateJob.value = null
                 _toastMessage.value = "تعذّرت قراءة إطارات الفيديو على الهاتف"
@@ -813,7 +1069,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 sheepOut = res.sheepOut,
                 netEntered = res.netEntered,
                 elapsedSec = res.elapsedSec,
-                bindCamera = false,
                 highAccuracy = highAccuracy,
                 onDevice = true,
                 localReplayDir = res.replayDir.absolutePath,
@@ -821,25 +1076,73 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 message = "تم الحساب على الهاتف (${res.elapsedSec} ث): دخل ${res.netEntered} خروف"
             )
             _activeGateJob.value = doneJob
-            _status.value = _status.value.copy(
-                liveSheep = res.netEntered,
-                sheepIn = res.sheepIn,
-                sheepOut = res.sheepOut,
-                barnBalance = res.netEntered
-            )
+            persistDisplayCount(res.netEntered, "ذكاء بالهاتف")
             appendHistoryEntry(
                 count = res.netEntered,
                 sheepIn = res.sheepIn,
                 sheepOut = res.sheepOut,
                 sourceKind = "video",
-                label = "عدّ مباشر على الهاتف (${res.elapsedSec}ث)"
+                label = "فيديو على الهاتف (${res.elapsedSec}ث)"
             )
+            announceCountResult(res.netEntered)
             showGateDoneNotification(doneJob.message)
             _toastMessage.value = doneJob.message
             if (doneJob.replayReady) {
                 openGateReplay(doneJob)
             }
         }
+    }
+
+    // Real-time Live CameraX Gate Frame inference
+    fun detectLiveGateFrame(bmp: Bitmap): List<OnDeviceDetection> {
+        return onDeviceDetector.detect(
+            bitmap = bmp,
+            sheepConf = 0.22f,
+            personConf = 0.40f,
+            iouThreshold = 0.60f,
+            targetClasses = intArrayOf(18)
+        )
+    }
+
+    fun saveLiveCameraGateResult(sheepIn: Int, sheepOut: Int, elapsedSec: Int) {
+        val net = maxOf(0, sheepIn - sheepOut)
+        persistDisplayCount(net, "كاميرا مباشرة")
+        appendHistoryEntry(
+            count = net,
+            sheepIn = sheepIn,
+            sheepOut = sheepOut,
+            sourceKind = "live",
+            label = "عدّ مباشر بالكاميرا (${elapsedSec}ث)"
+        )
+        announceCountResult(net)
+        _toastMessage.value = "تم حفظ نتيجة العدّ المباشر: $net خروف"
+    }
+
+    fun adjustFlockCount(delta: Int) {
+        val next = (_displayFlockCount.value + delta).coerceIn(0, 9999)
+        persistDisplayCount(next, "تعديل يدوي")
+        val latest = _flockHistory.value.firstOrNull()
+        if (latest != null && (System.currentTimeMillis() - latest.timestampMs) < 3600_000L) {
+            val updatedFirst = latest.copy(count = next)
+            val updatedList = listOf(updatedFirst) + _flockHistory.value.drop(1)
+            saveHistoryList(updatedList)
+        } else {
+            appendHistoryEntry(
+                count = next,
+                sourceKind = "manual",
+                label = "تعديل يدوي"
+            )
+        }
+    }
+
+    private fun announceCountResult(counted: Int) {
+        val target = _flockTarget.value
+        val msg = if (target > 0 && counted < target) {
+            "تنبيه، نقص في القطيع! العدد $counted من أصل $target، ناقص ${target - counted} رأس"
+        } else {
+            "اكتمل العدّ، العدد $counted خروف"
+        }
+        speakArabicNotice(msg)
     }
 
     fun uploadGateVideoUri(
@@ -852,26 +1155,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         camId: String? = null
     ) {
         val base = activeBaseUrl()
-        if (base.isBlank()) return
-        viewModelScope.launch(Dispatchers.IO) {
+        if (base.isBlank()) {
+            _toastMessage.value = "العمل بالإنترنت يتطلب رابط السيرفر أو فعّل ذكاء الهاتف"
+            return
+        }
+        onDeviceGateJob?.cancel()
+        onDeviceGateJob = viewModelScope.launch(Dispatchers.IO) {
             try {
                 _activeGateJob.value = GateJobStatus(
                     jobId = "uploading",
                     status = "running",
                     progress = 5,
-                    bindCamera = !camId.isNullOrBlank(),
                     message = "جاري رفع الفيديو لعدّ الداخلين..."
                 )
-                val pair = readUriBytesAndName(uri)
-                if (pair == null) {
-                    _activeGateJob.value = null
-                    _toastMessage.value = "تعذّر قراءة ملف الفيديو"
-                    return@launch
-                }
-                val job = client.uploadGateVideo(
+                val fileName = resolveDisplayName(uri, "gate_${System.currentTimeMillis()}.mp4")
+                val job = client.uploadGateVideoUriStream(
                     baseUrl = base,
-                    videoBytes = pair.first,
-                    fileName = pair.second,
+                    cr = getApplication<Application>().contentResolver,
+                    uri = uri,
+                    fileName = fileName,
                     gateStart = gateStart,
                     gateEnd = gateEnd,
                     inDirection = inDirection,
@@ -879,6 +1181,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     highAccuracy = highAccuracy,
                     camId = camId
                 )
+                if (!isActive) return@launch
                 if (job == null || job.jobId.isBlank()) {
                     _activeGateJob.value = null
                     _toastMessage.value = "فشل إرسال الفيديو للعدّ"
@@ -887,8 +1190,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _activeGateJob.value = job
                 pollGateJob(job.jobId)
             } catch (e: Exception) {
-                _activeGateJob.value = null
-                _toastMessage.value = "خطأ أثناء رفع الفيديو: ${e.message}"
+                if (isActive) {
+                    _activeGateJob.value = null
+                    _toastMessage.value = "خطأ أثناء رفع الفيديو: ${e.message}"
+                }
             }
         }
     }
@@ -907,19 +1212,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _activeGateJob.value = cur
                     if (cur.status == "done" || cur.status == "error") {
                         client.fetchStatus(base)?.let {
-                            _status.value = it
+                            applyServerStatusPreservingHero(it)
                             markSyncedNow()
                         }
                         refreshEvents()
                         _toastMessage.value = cur.message
                         if (cur.status == "done") {
+                            persistDisplayCount(cur.netEntered, "سحابة Render")
                             appendHistoryEntry(
                                 count = cur.netEntered,
                                 sheepIn = cur.sheepIn,
                                 sheepOut = cur.sheepOut,
                                 sourceKind = "video",
-                                label = "فيديو الدخول (${cur.jobId.takeLast(4)})"
+                                label = "فيديو السحابة (${cur.jobId.takeLast(4)})"
                             )
+                            announceCountResult(cur.netEntered)
                             showGateDoneNotification(cur.message)
                             if (cur.replayReady) {
                                 openGateReplay(cur)
@@ -980,7 +1287,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 var idx = 0
                 while (isActive && _replayJob.value != null && !_replayPaused.value) {
                     val f = files[idx % files.size]
-                    val bmp = android.graphics.BitmapFactory.decodeFile(f.absolutePath)
+                    val bmp = BitmapFactory.decodeFile(f.absolutePath)
                     if (bmp != null) _replayFrame.value = bmp
                     idx = (idx + 1) % files.size
                     delay(if (idx == 0) 650L else frameDelayMs)
@@ -1007,10 +1314,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 if (client.updateCameraMode(base, camId, gateInDirection = next)) {
-                    client.fetchStatus(base)?.let {
-                        _status.value = it
-                        cacheCamerasIfConfigured(base, it)
-                    }
+                    client.fetchStatus(base)?.let { applyServerStatusPreservingHero(it) }
                     _toastMessage.value = if (next == "left_to_right") {
                         "اتجاه الدخول الآن: من اليسار لليمين (أو من الأعلى للأسفل)"
                     } else {
@@ -1028,59 +1332,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 if (client.updateCameraMode(base, camId, gateOneWay = enabled)) {
-                    client.fetchStatus(base)?.let {
-                        _status.value = it
-                        cacheCamerasIfConfigured(base, it)
-                    }
+                    client.fetchStatus(base)?.let { applyServerStatusPreservingHero(it) }
                     _toastMessage.value = if (enabled) "تم تفعيل الدخول باتجاه واحد فقط" else "تم تفعيل احتساب الداخل والخارج"
                 }
             } catch (e: Exception) {
                 _toastMessage.value = "خطأ: ${e.message}"
-            }
-        }
-    }
-
-    private fun cacheCamerasIfConfigured(base: String, st: com.sheepguard.app.data.ServerStatus) {
-        val hasConfigured = st.cameras.any { it.videoSource.isNotBlank() } || st.videoSource.isNotBlank()
-        if (!hasConfigured) return
-        val raw = client.fetchConfigRaw(base) ?: return
-        prefs.edit().putString("cached_config_${_mode.value.name}", raw).apply()
-    }
-
-    private fun syncOrRestoreCameras(
-        base: String,
-        st: com.sheepguard.app.data.ServerStatus
-    ): com.sheepguard.app.data.ServerStatus {
-        val serverHasSource = st.cameras.any { it.videoSource.isNotBlank() } || st.videoSource.isNotBlank()
-        val key = "cached_config_${_mode.value.name}"
-        if (serverHasSource) {
-            client.fetchConfigRaw(base)?.let { raw ->
-                prefs.edit().putString(key, raw).apply()
-            }
-            return st
-        }
-        val cached = prefs.getString(key, null)
-        if (!cached.isNullOrBlank()) {
-            if (client.restoreCamerasFromCachedConfig(base, cached)) {
-                return client.fetchStatus(base) ?: st
-            }
-        }
-        return st
-    }
-
-    fun deleteCamera(camId: String) {
-        val base = activeBaseUrl()
-        viewModelScope.launch(Dispatchers.IO) {
-            try {
-                if (client.deleteCamera(base, camId)) {
-                    client.fetchStatus(base)?.let { st ->
-                        _status.value = st
-                        cacheCamerasIfConfigured(base, st)
-                    }
-                    _toastMessage.value = "تم حذف الكاميرا"
-                }
-            } catch (e: Exception) {
-                _toastMessage.value = "تعذّر الحذف: ${e.message}"
             }
         }
     }
@@ -1099,10 +1355,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val ok = client.updateVideoSource(base, source, ntfyUrl)
                 if (ok) {
-                    client.fetchStatus(base)?.let { st ->
-                        _status.value = st
-                        cacheCamerasIfConfigured(base, st)
-                    }
+                    client.fetchStatus(base)?.let { applyServerStatusPreservingHero(it) }
                 }
                 _toastMessage.value = if (ok) "تم تحديث مصدر الكاميرا وحفظه" else "فشل تحديث الإعدادات"
             } catch (e: Exception) {
@@ -1113,9 +1366,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refreshEvents() {
         val base = activeBaseUrl()
+        if (base.isBlank()) return
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                _events.value = client.fetchEvents(base)
+                updateEventsList(client.fetchEvents(base))
             } catch (_: Exception) {
             }
         }
@@ -1134,6 +1388,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun startLiveStream() {
         if (streamJob?.isActive == true) return
         val base = activeBaseUrl()
+        if (base.isBlank()) return
         val camId = _selectedCamId.value
         _streamError.value = null
         streamJob = viewModelScope.launch(Dispatchers.IO) {
@@ -1163,69 +1418,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _toastMessage.value = if (enabled) "تم تفعيل التحليل السريع على الهاتف" else "تم التحويل للتحليل عبر السحابة"
     }
 
-    fun setWatchdogActive(enabled: Boolean) {
-        _watchdogActive.value = enabled
-        watchdogConsecutive = 0
-        if (!enabled) _watchdogPersonCount.value = 0
-    }
-
-    fun analyzeWatchdogBitmap(bmp: Bitmap) {
-        if (!_watchdogActive.value || watchdogInFlight) return
-        watchdogInFlight = true
-        viewModelScope.launch(Dispatchers.IO) {
-            try {
-                val dets = onDeviceDetector.detect(
-                    bitmap = bmp,
-                    sheepConf = 0.25f,
-                    personConf = 0.42f,
-                    iouThreshold = 0.55f,
-                    targetClasses = intArrayOf(0)
-                )
-                val count = dets.size
-                _watchdogPersonCount.value = count
-                if (count > 0) {
-                    watchdogConsecutive += 1
-                    val nowMs = System.currentTimeMillis()
-                    if (watchdogConsecutive >= 2 && (nowMs - watchdogLastSentMs) >= 15_000L) {
-                        watchdogLastSentMs = nowMs
-                        val mutable = bmp.copy(Bitmap.Config.ARGB_8888, true)
-                        val canvas = android.graphics.Canvas(mutable)
-                        val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-                            color = android.graphics.Color.RED
-                            strokeWidth = 5f
-                            style = android.graphics.Paint.Style.STROKE
-                        }
-                        dets.forEach { d ->
-                            canvas.drawRect(d.left, d.top, d.right, d.bottom, paint)
-                        }
-                        val bos = java.io.ByteArrayOutputStream()
-                        mutable.compress(Bitmap.CompressFormat.JPEG, 82, bos)
-                        mutable.recycle()
-
-                        val ok = runCatching {
-                            client.pushEdgeIntruderAlert(
-                                baseUrl = activeBaseUrl(),
-                                jpegBytes = bos.toByteArray(),
-                                cameraName = "هاتف الحراسة",
-                                intruderCount = count
-                            )
-                        }.getOrDefault(false)
-                        if (ok) {
-                            val fmt = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault())
-                            _watchdogLastUploadAt.value = fmt.format(java.util.Date())
-                            refreshEvents()
-                        }
-                    }
-                } else {
-                    watchdogConsecutive = 0
-                }
-            } catch (_: Exception) {
-            } finally {
-                watchdogInFlight = false
-            }
-        }
-    }
-
     fun setThemeMode(mode: AppThemeMode) {
         _themeMode.value = mode
         prefs.edit().putString("theme_mode", mode.name).apply()
@@ -1247,6 +1439,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _toastMessage.value = if (clean > 0) "تم تحديد هدف القطيع: $clean رأس" else "تم إلغاء هدف القطيع"
     }
 
+    fun setSessionTag(tag: String) {
+        _sessionTag.value = tag
+        prefs.edit().putString("session_tag", tag).apply()
+    }
+
     private fun loadHistoryFromPrefs(): List<FlockHistoryEntry> {
         val raw = prefs.getString("flock_history", null) ?: return emptyList()
         return try {
@@ -1263,6 +1460,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         sheepOut = o.optInt("out", 0),
                         targetFlock = o.optInt("target", 0),
                         sourceKind = o.optString("kind", "video"),
+                        sessionTag = o.optString("tag", "مساء"),
                         label = o.optString("label", "")
                     )
                 )
@@ -1273,27 +1471,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun appendHistoryEntry(
-        count: Int,
-        sheepIn: Int = 0,
-        sheepOut: Int = 0,
-        sourceKind: String,
-        label: String
-    ) {
-        val entry = FlockHistoryEntry(
-            id = "${System.currentTimeMillis()}",
-            timestampMs = System.currentTimeMillis(),
-            count = count,
-            sheepIn = sheepIn,
-            sheepOut = sheepOut,
-            targetFlock = _flockTarget.value,
-            sourceKind = sourceKind,
-            label = label
-        )
-        val updated = (listOf(entry) + _flockHistory.value).take(20)
-        _flockHistory.value = updated
+    private fun saveHistoryList(list: List<FlockHistoryEntry>) {
+        val trimmed = list.take(20)
+        _flockHistory.value = trimmed
         val arr = JSONArray()
-        updated.forEach { item ->
+        trimmed.forEach { item ->
             arr.put(
                 JSONObject()
                     .put("id", item.id)
@@ -1303,10 +1485,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     .put("out", item.sheepOut)
                     .put("target", item.targetFlock)
                     .put("kind", item.sourceKind)
+                    .put("tag", item.sessionTag)
                     .put("label", item.label)
             )
         }
         prefs.edit().putString("flock_history", arr.toString()).apply()
+    }
+
+    private fun appendHistoryEntry(
+        count: Int,
+        sheepIn: Int = 0,
+        sheepOut: Int = 0,
+        sourceKind: String,
+        label: String
+    ) {
+        val tag = _sessionTag.value
+        val fullLabel = if (tag != "حر" && label.isNotBlank()) "$tag • $label" else label
+        val entry = FlockHistoryEntry(
+            id = "${System.currentTimeMillis()}",
+            timestampMs = System.currentTimeMillis(),
+            count = count,
+            sheepIn = sheepIn,
+            sheepOut = sheepOut,
+            targetFlock = _flockTarget.value,
+            sourceKind = sourceKind,
+            sessionTag = tag,
+            label = fullLabel
+        )
+        saveHistoryList(listOf(entry) + _flockHistory.value)
     }
 
     fun clearFlockHistory() {
@@ -1323,9 +1529,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 if (job?.onDevice == true && !job.localReplayDir.isNullOrBlank()) {
-                    val lastFrame = File(job.localReplayDir).listFiles { f -> f.name.endsWith(".jpg") }
-                        ?.maxByOrNull { it.name }
-                    val bmp = lastFrame?.let { android.graphics.BitmapFactory.decodeFile(it.absolutePath) }
+                    // Pick peak-tracked middle frame rather than empty trailing barn frame
+                    val files = File(job.localReplayDir).listFiles { f -> f.name.endsWith(".jpg") }
+                        ?.sortedBy { it.name }
+                        ?: emptyList()
+                    val bestFile = files.getOrNull(files.size / 2) ?: files.lastOrNull()
+                    val bmp = bestFile?.let { BitmapFactory.decodeFile(it.absolutePath) }
                     if (bmp != null) {
                         saveSnapshotToGallery(bmp, "gate_${job.netEntered}")
                         bmp.recycle()
@@ -1363,7 +1572,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val out = File(ctx.getExternalFilesDir(Environment.DIRECTORY_MOVIES), fileName)
                     out.parentFile?.mkdirs()
                     out.writeBytes(bytes)
-                    _toastMessage.value = "تم حفظ الفيديو: ${out.name}"
+                    _toastMessage.value = "تم حفظ الملف: ${out.name}"
                 }
             } catch (e: Exception) {
                 _toastMessage.value = "خطأ أثناء حفظ الفيديو: ${e.message}"
@@ -1392,7 +1601,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         values.clear()
                         values.put(MediaStore.Images.Media.IS_PENDING, 0)
                         cr.update(uri, values, null, null)
-                        _toastMessage.value = "تم حفظ اللقطة في الصور"
+                        _toastMessage.value = "تم حفظ اللقطة في المعرض"
                     }
                 } else {
                     val out = File(ctx.getExternalFilesDir(Environment.DIRECTORY_PICTURES), fileName)
@@ -1443,11 +1652,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun openAppPendingIntent(ctx: Context): PendingIntent {
+        val intent = Intent(ctx, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        return PendingIntent.getActivity(
+            ctx,
+            100,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val nm = getApplication<Application>().getSystemService(NotificationManager::class.java)
             val sound = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
                 ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+            val alarmAttrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_ALARM)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .build()
             val channel = NotificationChannel(
                 CHANNEL_ID,
                 "إنذارات كشف السارق",
@@ -1455,7 +1680,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ).apply {
                 description = "تنبيهات فورية عند اكتشاف شخص داخل الحظيرة"
                 enableVibration(true)
-                setSound(sound, null)
+                setSound(sound, alarmAttrs)
             }
             nm.createNotificationChannel(channel)
 
@@ -1483,6 +1708,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             .setSmallIcon(android.R.drawable.ic_menu_info_details)
             .setContentTitle("اكتمل عدّ دخول الغنم")
             .setContentText(message)
+            .setContentIntent(openAppPendingIntent(ctx))
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
             .setAutoCancel(true)
             .build()
@@ -1502,15 +1728,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             .setSmallIcon(android.R.drawable.ic_dialog_alert)
             .setContentTitle("تنبيه أمني - حظيرة الغنم!")
             .setContentText(message)
+            .setContentIntent(openAppPendingIntent(ctx))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_ALARM)
             .setAutoCancel(true)
             .build()
-        NotificationManagerCompat.from(ctx).notify(System.currentTimeMillis().toInt(), notif)
+        NotificationManagerCompat.from(ctx).notify((System.currentTimeMillis() and 0x7FFFFFFF).toInt(), notif)
     }
 
     override fun onCleared() {
         stopLiveStream()
+        onDeviceGateJob?.cancel()
+        gateJobPoll?.cancel()
         onDeviceDetector.close()
+        runCatching {
+            ttsEngine?.stop()
+            ttsEngine?.shutdown()
+        }
         reconnectJob?.cancel()
         webSocket?.close(1000, "cleared")
         super.onCleared()

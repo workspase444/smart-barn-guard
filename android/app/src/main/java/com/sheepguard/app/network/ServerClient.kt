@@ -1,7 +1,9 @@
 package com.sheepguard.app.network
 
+import android.content.ContentResolver
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.net.Uri
 import com.sheepguard.app.data.CameraInfo
 import com.sheepguard.app.data.CameraPreset
 import com.sheepguard.app.data.CameraTestResult
@@ -9,40 +11,86 @@ import com.sheepguard.app.data.GateJobStatus
 import com.sheepguard.app.data.GuardEvent
 import com.sheepguard.app.data.NormPoint
 import com.sheepguard.app.data.OnDemandCountResult
+import com.sheepguard.app.data.ServerConfigMeta
 import com.sheepguard.app.data.ServerStatus
+import okhttp3.Interceptor
+import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import okio.BufferedSink
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
 class ServerClient {
+    @Volatile
+    private var authToken: String = ""
+
+    private val authInterceptor = Interceptor { chain ->
+        val tok = authToken
+        val orig = chain.request()
+        if (tok.isBlank()) {
+            chain.proceed(orig)
+        } else {
+            chain.proceed(orig.newBuilder().header("Authorization", "Bearer $tok").build())
+        }
+    }
+
     private val apiClient = OkHttpClient.Builder()
-        .connectTimeout(6, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS)
+        .addInterceptor(authInterceptor)
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
         .build()
 
     private val countClient = OkHttpClient.Builder()
-        .connectTimeout(12, TimeUnit.SECONDS)
+        .addInterceptor(authInterceptor)
+        .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
-        .writeTimeout(60, TimeUnit.SECONDS)
+        .writeTimeout(90, TimeUnit.SECONDS)
         .build()
 
     private val streamClient = OkHttpClient.Builder()
-        .connectTimeout(6, TimeUnit.SECONDS)
+        .addInterceptor(authInterceptor)
+        .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
         .build()
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
+    fun setAuthToken(token: String) {
+        authToken = token.trim()
+    }
+
     private fun normalizeBaseUrl(raw: String): String {
         return raw.trim().trimEnd('/')
+    }
+
+    fun testConnection(baseUrl: String): Pair<Boolean, String> {
+        val url = "${normalizeBaseUrl(baseUrl)}/health"
+        val req = Request.Builder().url(url).get().build()
+        val t0 = System.nanoTime()
+        return apiClient.newCall(req).execute().use { resp ->
+            val ms = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
+            if (!resp.isSuccessful) {
+                false to "HTTP ${resp.code}"
+            } else {
+                // Also verify auth passes on /api/status if auth token is enabled
+                val statusOk = fetchStatus(baseUrl) != null
+                if (statusOk) {
+                    true to "متصل بنجاح (${ms} ms)"
+                } else {
+                    false to "فشل التحقق (تأكد من رمز الأمان API Token)"
+                }
+            }
+        }
     }
 
     fun fetchStatus(baseUrl: String): ServerStatus? {
@@ -53,6 +101,16 @@ class ServerClient {
             val body = resp.body?.string() ?: return null
             return parseStatus(JSONObject(body))
         }
+    }
+
+    fun fetchConfigMeta(baseUrl: String): ServerConfigMeta? {
+        val raw = fetchConfigRaw(normalizeBaseUrl(baseUrl)) ?: return null
+        val o = JSONObject(raw)
+        return ServerConfigMeta(
+            ntfyTopicUrl = o.optString("ntfy_topic_url", ""),
+            roiYMin = o.optDouble("roi_y_min", 0.0),
+            videoSource = o.optString("video_source", "")
+        )
     }
 
     fun setArmed(baseUrl: String, armed: Boolean): Boolean {
@@ -67,55 +125,55 @@ class ServerClient {
 
     fun updateMode(
         baseUrl: String,
-        detectorBackend: String? = null,
         denseFlockMode: Boolean? = null,
         pointMode: Boolean? = null,
         roiYMin: Double? = null
     ): ServerStatus? {
         val url = "${normalizeBaseUrl(baseUrl)}/api/mode"
-        val json = JSONObject()
-        detectorBackend?.let { json.put("detector_backend", it) }
-        denseFlockMode?.let { json.put("dense_flock_mode", it) }
-        pointMode?.let { json.put("point_mode", it) }
-        roiYMin?.let { json.put("roi_y_min", it) }
+        val obj = JSONObject()
+        denseFlockMode?.let { obj.put("dense_flock_mode", it) }
+        pointMode?.let { obj.put("point_mode", it) }
+        roiYMin?.let { obj.put("roi_y_min", it) }
         val req = Request.Builder()
             .url(url)
-            .post(json.toString().toRequestBody(jsonMediaType))
+            .post(obj.toString().toRequestBody(jsonMediaType))
             .build()
         apiClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) return null
             val body = resp.body?.string() ?: return null
-            val statusObj = JSONObject(body).optJSONObject("status") ?: return null
-            return parseStatus(statusObj)
+            val root = JSONObject(body)
+            return if (root.has("status")) parseStatus(root.getJSONObject("status")) else null
         }
-    }
-
-    fun resetCounts(baseUrl: String): Boolean {
-        val url = "${normalizeBaseUrl(baseUrl)}/api/reset-counts"
-        val req = Request.Builder()
-            .url(url)
-            .post("{}".toRequestBody(jsonMediaType))
-            .build()
-        apiClient.newCall(req).execute().use { return it.isSuccessful }
     }
 
     fun updateVideoSource(baseUrl: String, source: String, ntfyUrl: String): Boolean {
         val base = normalizeBaseUrl(baseUrl)
-        val cfgReq = Request.Builder().url("$base/api/config").get().build()
-        val cfgJson = apiClient.newCall(cfgReq).execute().use { resp ->
-            if (!resp.isSuccessful) return false
-            JSONObject(resp.body?.string() ?: return false)
-        }
-        cfgJson.put("video_source", source.trim())
-        if (ntfyUrl.isNotBlank()) {
-            cfgJson.put("ntfy_topic_url", ntfyUrl.trim())
-        }
+        val raw = fetchConfigRaw(base) ?: return false
+        val cfgJson = JSONObject(raw)
+        if (source.isNotBlank()) cfgJson.put("video_source", source.trim())
+        cfgJson.put("ntfy_topic_url", ntfyUrl.trim())
 
         val postReq = Request.Builder()
             .url("$base/api/config")
             .post(cfgJson.toString().toRequestBody(jsonMediaType))
             .build()
         apiClient.newCall(postReq).execute().use { return it.isSuccessful }
+    }
+
+    fun updateNtfyTopicUrl(baseUrl: String, ntfyUrl: String): Pair<Boolean, String> {
+        val base = normalizeBaseUrl(baseUrl)
+        val raw = fetchConfigRaw(base) ?: return false to "تعذّر الاتصال بالسيرفر"
+        val cfgJson = JSONObject(raw)
+        cfgJson.put("ntfy_topic_url", ntfyUrl.trim())
+        val postReq = Request.Builder()
+            .url("$base/api/config")
+            .post(cfgJson.toString().toRequestBody(jsonMediaType))
+            .build()
+        apiClient.newCall(postReq).execute().use { resp ->
+            if (resp.isSuccessful) return true to "تم حفظ قناة الإنذار الخارجي"
+            val detail = runCatching { JSONObject(resp.body?.string() ?: "{}").optString("detail") }.getOrDefault("")
+            return false to (detail.ifBlank { "HTTP ${resp.code}" })
+        }
     }
 
     fun fetchCameraPresets(baseUrl: String): List<CameraPreset> {
@@ -182,7 +240,7 @@ class ServerClient {
             return CameraTestResult(
                 ok = o.optBoolean("ok", false),
                 url = o.optString("url", ""),
-                message = o.optString("message", "تعذر فحص الكاميرا")
+                message = o.optString("message", o.optString("detail", "تعذر فحص الكاميرا"))
             )
         }
     }
@@ -215,9 +273,7 @@ class ServerClient {
             return OnDemandCountResult(
                 ok = o.optString("status", "ok") == "ok",
                 count = o.optInt("count", 0),
-                inferenceMs = o.optDouble("inference_ms", 0.0),
                 source = o.optString("source", ""),
-                model = o.optString("model", ""),
                 message = "تم عدّ ${o.optInt("count", 0)} رأس (${o.optString("source", "gpu")})"
             )
         }
@@ -253,46 +309,50 @@ class ServerClient {
         gateOneWay: Boolean? = null
     ): Boolean {
         val url = "${normalizeBaseUrl(baseUrl)}/api/cameras/$camId/mode"
-        val json = JSONObject()
-        denseFlockMode?.let { json.put("dense_flock_mode", it) }
-        pointMode?.let { json.put("point_mode", it) }
-        roiYMin?.let { json.put("roi_y_min", it) }
-        gateInDirection?.let { json.put("gate_in_direction", it) }
-        gateOneWay?.let { json.put("gate_one_way", it) }
+        val obj = JSONObject()
+        denseFlockMode?.let { obj.put("dense_flock_mode", it) }
+        pointMode?.let { obj.put("point_mode", it) }
+        roiYMin?.let { obj.put("roi_y_min", it) }
+        gateInDirection?.let { obj.put("gate_in_direction", it) }
+        gateOneWay?.let { obj.put("gate_one_way", it) }
         val req = Request.Builder()
             .url(url)
-            .post(json.toString().toRequestBody(jsonMediaType))
+            .post(obj.toString().toRequestBody(jsonMediaType))
             .build()
         apiClient.newCall(req).execute().use { return it.isSuccessful }
     }
 
     fun startCameraRecording(baseUrl: String, camId: String): Pair<Boolean, String?> {
         val url = "${normalizeBaseUrl(baseUrl)}/api/cameras/$camId/record/start"
-        val req = Request.Builder().url(url).post("{}".toRequestBody(jsonMediaType)).build()
+        val req = Request.Builder()
+            .url(url)
+            .post("{}".toRequestBody(jsonMediaType))
+            .build()
         apiClient.newCall(req).execute().use { resp ->
-            val raw = resp.body?.string() ?: "{}"
-            val obj = JSONObject(raw)
-            return if (resp.isSuccessful && obj.optBoolean("ok", false)) {
-                true to null
-            } else {
-                false to obj.optString("detail", obj.optString("error", "تعذر بدء التسجيل"))
-            }
+            if (resp.isSuccessful) return true to null
+            val detail = runCatching { JSONObject(resp.body?.string() ?: "{}").optString("detail") }.getOrDefault("")
+            return false to detail.ifBlank { "HTTP ${resp.code}" }
         }
     }
 
     fun stopCameraRecording(baseUrl: String, camId: String): GateJobStatus? {
         val url = "${normalizeBaseUrl(baseUrl)}/api/cameras/$camId/record/stop"
-        val req = Request.Builder().url(url).post("{}".toRequestBody(jsonMediaType)).build()
-        countClient.newCall(req).execute().use { resp ->
+        val req = Request.Builder()
+            .url(url)
+            .post("{}".toRequestBody(jsonMediaType))
+            .build()
+        apiClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) return null
             val raw = resp.body?.string() ?: return null
             return parseGateJob(JSONObject(raw))
         }
     }
 
-    fun uploadGateVideo(
+    // Stream video from ContentResolver without loading the entire MP4 into RAM (prevents OOM)
+    fun uploadGateVideoUriStream(
         baseUrl: String,
-        videoBytes: ByteArray,
+        cr: ContentResolver,
+        uri: Uri,
         fileName: String,
         gateStart: NormPoint = NormPoint(0.10f, 0.62f),
         gateEnd: NormPoint = NormPoint(0.95f, 0.62f),
@@ -302,9 +362,22 @@ class ServerClient {
         camId: String? = null
     ): GateJobStatus? {
         val url = "${normalizeBaseUrl(baseUrl)}/api/gate/count-video"
+        val streamBody = object : RequestBody() {
+            override fun contentType(): MediaType = "video/mp4".toMediaType()
+            override fun writeTo(sink: BufferedSink) {
+                cr.openInputStream(uri)?.use { inp ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val read = inp.read(buf)
+                        if (read < 0) break
+                        sink.write(buf, 0, read)
+                    }
+                } ?: throw IllegalStateException("تعذر فتح ملف الفيديو")
+            }
+        }
         val builder = MultipartBody.Builder()
             .setType(MultipartBody.FORM)
-            .addFormDataPart("file", fileName, videoBytes.toRequestBody("video/mp4".toMediaType()))
+            .addFormDataPart("file", fileName, streamBody)
             .addFormDataPart("gate_start_x", gateStart.x.toString())
             .addFormDataPart("gate_start_y", gateStart.y.toString())
             .addFormDataPart("gate_end_x", gateEnd.x.toString())
@@ -344,9 +417,7 @@ class ServerClient {
             sheepOut = o.optInt("sheep_out", 0),
             netEntered = o.optInt("net_entered", 0),
             elapsedSec = o.optDouble("elapsed_sec", 0.0),
-            bindCamera = o.optBoolean("bind_camera", false),
             highAccuracy = o.optBoolean("high_accuracy", true),
-            snapshotFilename = if (o.isNull("snapshot_filename")) null else o.optString("snapshot_filename").ifBlank { null },
             replayReady = o.optBoolean("replay_ready", false),
             message = o.optString("message", "")
         )
@@ -359,23 +430,6 @@ class ServerClient {
             if (!resp.isSuccessful) return null
             return resp.body?.bytes()
         }
-    }
-
-    fun pushEdgeIntruderAlert(
-        baseUrl: String,
-        jpegBytes: ByteArray,
-        cameraName: String = "هاتف الحراسة",
-        intruderCount: Int = 1
-    ): Boolean {
-        val url = "${normalizeBaseUrl(baseUrl)}/api/edge/intruder-alert"
-        val body = MultipartBody.Builder()
-            .setType(MultipartBody.FORM)
-            .addFormDataPart("file", "edge_${System.currentTimeMillis()}.jpg", jpegBytes.toRequestBody("image/jpeg".toMediaType()))
-            .addFormDataPart("camera_name", cameraName)
-            .addFormDataPart("intruder_count", intruderCount.toString())
-            .build()
-        val req = Request.Builder().url(url).post(body).build()
-        apiClient.newCall(req).execute().use { return it.isSuccessful }
     }
 
     fun resetCameraCounts(baseUrl: String, camId: String): Boolean {
@@ -436,6 +490,7 @@ class ServerClient {
         bytes: ByteArray,
         fileName: String,
         useSahi: Boolean = true,
+        roiYMin: Double = 0.0,
         camId: String? = null
     ): OnDemandCountResult {
         val base = normalizeBaseUrl(baseUrl)
@@ -445,8 +500,9 @@ class ServerClient {
             .addFormDataPart("file", fileName, bytes.toRequestBody(mediaType))
             .build()
         val camQ = if (!camId.isNullOrBlank()) "&camera_id=$camId" else ""
+        val roiQ = if (roiYMin > 0.0) "&roi_y_min=$roiYMin" else ""
         val req = Request.Builder()
-            .url("$base/count?use_sahi=$useSahi&model_name=rtdetr-l$camQ")
+            .url("$base/count?use_sahi=$useSahi&model_name=rtdetr-l$roiQ$camQ")
             .post(body)
             .build()
         countClient.newCall(req).execute().use { resp ->
@@ -458,9 +514,7 @@ class ServerClient {
             return OnDemandCountResult(
                 ok = o.optString("status", "ok") == "ok",
                 count = o.optInt("count", 0),
-                inferenceMs = o.optDouble("inference_ms", 0.0),
                 source = o.optString("source", ""),
-                model = o.optString("model", ""),
                 message = "العدد في الصورة: ${o.optInt("count", 0)} رأس"
             )
         }
@@ -468,10 +522,9 @@ class ServerClient {
 
     fun uploadCameraMedia(baseUrl: String, camId: String?, bytes: ByteArray, fileName: String): Boolean {
         val base = normalizeBaseUrl(baseUrl)
-        val mediaType = "application/octet-stream".toMediaType()
         val body = MultipartBody.Builder()
             .setType(MultipartBody.FORM)
-            .addFormDataPart("file", fileName, bytes.toRequestBody(mediaType))
+            .addFormDataPart("file", fileName, bytes.toRequestBody("application/octet-stream".toMediaType()))
             .build()
         val q = if (!camId.isNullOrBlank()) "?camera_id=$camId" else ""
         val req = Request.Builder()
@@ -487,32 +540,12 @@ class ServerClient {
         apiClient.newCall(req).execute().use { return it.isSuccessful }
     }
 
-    fun fetchConfigRaw(baseUrl: String): String? {
-        val url = "${normalizeBaseUrl(baseUrl)}/api/config"
-        val req = Request.Builder().url(url).get().build()
+    private fun fetchConfigRaw(base: String): String? {
+        val req = Request.Builder().url("$base/api/config").get().build()
         apiClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) return null
             return resp.body?.string()
         }
-    }
-
-    fun restoreCamerasFromCachedConfig(baseUrl: String, cachedJson: String): Boolean {
-        val base = normalizeBaseUrl(baseUrl)
-        val liveRaw = fetchConfigRaw(base) ?: return false
-        val liveObj = JSONObject(liveRaw)
-        val cachedObj = JSONObject(cachedJson)
-        val cachedCams = cachedObj.optJSONArray("cameras") ?: return false
-        if (cachedCams.length() == 0) return false
-        liveObj.put("cameras", cachedCams)
-        liveObj.put("video_source", cachedObj.optString("video_source", ""))
-        if (cachedObj.optString("ntfy_topic_url", "").isNotBlank()) {
-            liveObj.put("ntfy_topic_url", cachedObj.optString("ntfy_topic_url", ""))
-        }
-        val postReq = Request.Builder()
-            .url("$base/api/config")
-            .post(liveObj.toString().toRequestBody(jsonMediaType))
-            .build()
-        apiClient.newCall(postReq).execute().use { return it.isSuccessful }
     }
 
     fun fetchEvents(baseUrl: String, limit: Int = 40): List<GuardEvent> {
@@ -557,11 +590,13 @@ class ServerClient {
         onConnectionChanged: (Boolean) -> Unit
     ): WebSocket {
         val normalized = normalizeBaseUrl(baseUrl)
-        val wsUrl = when {
+        val baseWs = when {
             normalized.startsWith("https://") -> "wss://" + normalized.removePrefix("https://") + "/ws"
             normalized.startsWith("http://") -> "ws://" + normalized.removePrefix("http://") + "/ws"
             else -> "ws://$normalized/ws"
         }
+        val tok = authToken
+        val wsUrl = if (tok.isNotBlank()) "$baseWs?token=${URLEncoder.encode(tok, "UTF-8")}" else baseWs
         val req = Request.Builder().url(wsUrl).build()
         return apiClient.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
@@ -681,14 +716,13 @@ class ServerClient {
                         videoSource = c.optString("video_source", ""),
                         armed = c.optBoolean("armed", true),
                         pointMode = c.optBoolean("point_mode", true),
-                        denseFlockMode = c.optBoolean("dense_flock_mode", false),
                         liveSheep = c.optInt("live_sheep", 0),
                         sheepIn = c.optInt("sheep_in", 0),
                         sheepOut = c.optInt("sheep_out", 0),
                         intruderActive = c.optBoolean("intruder_active", false),
                         recordingActive = c.optBoolean("recording_active", false),
                         recordingElapsedSec = c.optDouble("recording_elapsed_sec", 0.0),
-                        gateInDirection = c.optString("gate_in_direction", "left_to_right"),
+                        gateInDirection = c.optString("gate_in_direction", "right_to_left"),
                         gateOneWay = c.optBoolean("gate_one_way", false)
                     )
                 )
@@ -698,9 +732,7 @@ class ServerClient {
         val activeJob = activeJobObj?.let { parseGateJob(it) }
         return ServerStatus(
             status = obj.optString("status", "idle"),
-            modelReady = obj.optBoolean("model_ready", false),
             modalConfigured = obj.optBoolean("modal_configured", false),
-            detectorBackend = obj.optString("detector_backend", "gpu_rtdetr"),
             denseFlockMode = obj.optBoolean("dense_flock_mode", false),
             pointMode = obj.optBoolean("point_mode", true),
             roiYMin = obj.optDouble("roi_y_min", 0.0),
@@ -709,15 +741,10 @@ class ServerClient {
             liveSheep = obj.optInt("total_live_sheep", obj.optInt("live_sheep", 0)),
             sheepIn = obj.optInt("sheep_in", 0),
             sheepOut = obj.optInt("sheep_out", 0),
-            barnBalance = obj.optInt("barn_balance", 0),
             intruderActive = obj.optInt("intruder_active", 0) == 1 || obj.optBoolean("intruder_active", false),
-            motionDetected = obj.optBoolean("motion_detected", false),
-            lastInferenceMs = obj.optDouble("last_inference_ms", 0.0),
-            aiFramesProcessed = obj.optInt("ai_frames_processed", 0),
-            aiFramesSkipped = obj.optInt("ai_frames_skipped", 0),
             recordingActive = obj.optBoolean("recording_active", false),
             recordingElapsedSec = obj.optDouble("recording_elapsed_sec", 0.0),
-            gateInDirection = obj.optString("gate_in_direction", "left_to_right"),
+            gateInDirection = obj.optString("gate_in_direction", "right_to_left"),
             gateOneWay = obj.optBoolean("gate_one_way", false),
             activeGateJob = activeJob,
             cameras = cams

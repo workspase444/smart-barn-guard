@@ -3,13 +3,24 @@ package com.sheepguard.app.ai
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
+import ai.onnxruntime.TensorInfo
+import ai.onnxruntime.providers.NNAPIFlags
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.RectF
+import android.os.Build
+import android.util.Log
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import java.util.Collections
+import java.util.EnumSet
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.roundToInt
 
 data class OnDeviceDetection(
@@ -21,7 +32,6 @@ data class OnDeviceDetection(
     val bottom: Float,
     val cxNorm: Float,
     val cyNorm: Float,
-    val footXNorm: Float,
     val footYNorm: Float
 )
 
@@ -34,8 +44,61 @@ class OnDeviceDetector(context: Context, modelAssetName: String = "yolo11n_416.o
     val inputSize: Int = 416
 
     private val lock = Any()
-    private val pixelScratch = IntArray(inputSize * inputSize)
-    private val chwScratch = FloatArray(3 * inputSize * inputSize)
+    private val plane = inputSize * inputSize
+    private val pixelScratch = IntArray(plane)
+    private val chwDirect: FloatBuffer = ByteBuffer
+        .allocateDirect(3 * plane * 4)
+        .order(ByteOrder.nativeOrder())
+        .asFloatBuffer()
+    private val letterboxBmp: Bitmap = Bitmap.createBitmap(inputSize, inputSize, Bitmap.Config.ARGB_8888)
+    private val letterboxCanvas = Canvas(letterboxBmp)
+    private val dstRect = RectF()
+    private val bgPaint = android.graphics.Paint().apply {
+        color = Color.rgb(114, 114, 114)
+        style = android.graphics.Paint.Style.FILL
+    }
+    private val bmpPaint = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)
+
+    // Precomputed 256-entry normalization & dark shadow-lift LUTs (0 divisions in hot pixel loop)
+    private val normLut = FloatArray(256) { it / 255f }
+    private val gammaLut = FloatArray(256) { i ->
+        ((i / 255.0).pow(0.76).toFloat()).coerceIn(0f, 1f)
+    }
+
+    private fun isEmulatorDevice(): Boolean {
+        return Build.FINGERPRINT.contains("generic", ignoreCase = true) ||
+            Build.MODEL.contains("Emulator", ignoreCase = true) ||
+            Build.MODEL.contains("Android SDK", ignoreCase = true) ||
+            Build.HARDWARE.contains("ranchu", ignoreCase = true) ||
+            Build.HARDWARE.contains("goldfish", ignoreCase = true)
+    }
+
+    private fun ensureModelFile(): File {
+        val modelFile = File(appCtx.filesDir, assetName)
+        if (!modelFile.exists() || modelFile.length() == 0L) {
+            appCtx.assets.open(assetName).use { inp ->
+                modelFile.outputStream().use { out -> inp.copyTo(out) }
+            }
+        }
+        return modelFile
+    }
+
+    private fun createSessionWithOpts(e: OrtEnvironment, path: String, enableAccelerators: Boolean): OrtSession {
+        val opts = OrtSession.SessionOptions().apply {
+            setIntraOpNumThreads(4)
+            setInterOpNumThreads(1)
+            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            if (enableAccelerators) {
+                runCatching { addXnnpack(Collections.emptyMap()) }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1 && !isEmulatorDevice()) {
+                    runCatching { addNnapi(EnumSet.of(NNAPIFlags.USE_FP16)) }
+                }
+            }
+            val optFile = File(appCtx.cacheDir, "${assetName}.ort")
+            runCatching { setOptimizedModelFilePath(optFile.absolutePath) }
+        }
+        return e.createSession(path, opts)
+    }
 
     private fun ensureLoaded(): Boolean {
         if (session != null) return true
@@ -43,17 +106,19 @@ class OnDeviceDetector(context: Context, modelAssetName: String = "yolo11n_416.o
             if (session != null) return@synchronized true
             try {
                 val e = OrtEnvironment.getEnvironment()
-                val opts = OrtSession.SessionOptions().apply {
-                    setIntraOpNumThreads(4)
-                    setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                val modelFile = ensureModelFile()
+                val s = try {
+                    createSessionWithOpts(e, modelFile.absolutePath, enableAccelerators = true)
+                } catch (hwErr: Exception) {
+                    Log.w("OnDeviceDetector", "Hardware EP fallback to CPU: ${hwErr.message}")
+                    createSessionWithOpts(e, modelFile.absolutePath, enableAccelerators = false)
                 }
-                val bytes = appCtx.assets.open(assetName).use { it.readBytes() }
-                val s = e.createSession(bytes, opts)
                 env = e
                 session = s
                 inputName = s.inputNames.firstOrNull() ?: "images"
                 true
-            } catch (_: Exception) {
+            } catch (exc: Exception) {
+                Log.e("OnDeviceDetector", "Failed to load ONNX model: ${exc.message}", exc)
                 false
             }
         }
@@ -78,31 +143,55 @@ class OnDeviceDetector(context: Context, modelAssetName: String = "yolo11n_416.o
         val padX = (inputSize - nw) / 2f
         val padY = (inputSize - nh) / 2f
 
-        val scaled = Bitmap.createScaledBitmap(bitmap, nw, nh, true)
-        val canvasBmp = Bitmap.createBitmap(inputSize, inputSize, Bitmap.Config.ARGB_8888)
-        val canvas = android.graphics.Canvas(canvasBmp)
-        canvas.drawColor(Color.rgb(114, 114, 114))
-        canvas.drawBitmap(scaled, padX, padY, null)
-        if (scaled != bitmap) scaled.recycle()
-
         synchronized(lock) {
-            canvasBmp.getPixels(pixelScratch, 0, inputSize, 0, 0, inputSize, inputSize)
-            canvasBmp.recycle()
+            // Draw into preallocated 416x416 canvas without allocating temporary scaled Bitmaps
+            letterboxCanvas.drawRect(0f, 0f, inputSize.toFloat(), inputSize.toFloat(), bgPaint)
+            dstRect.set(padX, padY, padX + nw, padY + nh)
+            letterboxCanvas.drawBitmap(bitmap, null, dstRect, bmpPaint)
 
-            val plane = inputSize * inputSize
+            letterboxBmp.getPixels(pixelScratch, 0, inputSize, 0, 0, inputSize, inputSize)
+
+            // Quick lower-ROI BT.601 luma estimate to apply shadow lift on dusk/night scenes
+            val startY = (padY + nh * 0.35f).roundToInt().coerceIn(0, inputSize - 1)
+            var lumaSum = 0L
+            var lumaCount = 0L
+            var y = startY
+            while (y < (padY + nh).roundToInt().coerceAtMost(inputSize)) {
+                var x = padX.roundToInt().coerceIn(0, inputSize - 1)
+                val endX = (padX + nw).roundToInt().coerceAtMost(inputSize)
+                val rowOff = y * inputSize
+                while (x < endX) {
+                    val px = pixelScratch[rowOff + x]
+                    val r = (px ushr 16) and 0xFF
+                    val g = (px ushr 8) and 0xFF
+                    val b = px and 0xFF
+                    lumaSum += (77L * r + 150L * g + 29L * b) ushr 8
+                    lumaCount += 1L
+                    x += 8
+                }
+                y += 8
+            }
+            val meanLuma = if (lumaCount > 0L) (lumaSum.toFloat() / lumaCount.toFloat()) else 128f
+            val lut = if (meanLuma < 78f) gammaLut else normLut
+
+            chwDirect.clear()
             for (i in 0 until plane) {
                 val px = pixelScratch[i]
-                chwScratch[i] = ((px ushr 16) and 0xFF) / 255f
-                chwScratch[plane + i] = ((px ushr 8) and 0xFF) / 255f
-                chwScratch[plane * 2 + i] = (px and 0xFF) / 255f
+                chwDirect.put(i, lut[(px ushr 16) and 0xFF])
+                chwDirect.put(plane + i, lut[(px ushr 8) and 0xFF])
+                chwDirect.put(plane * 2 + i, lut[px and 0xFF])
             }
+            chwDirect.position(0)
 
             val shape = longArrayOf(1L, 3L, inputSize.toLong(), inputSize.toLong())
-            OnnxTensor.createTensor(e, FloatBuffer.wrap(chwScratch), shape).use { tensor ->
-                s.run(mapOf(inputName to tensor)).use { outputs ->
-                    val raw = outputs[0].value
-                    return decodeYoloOutput(
-                        raw = raw,
+            OnnxTensor.createTensor(e, chwDirect, shape).use { tensor ->
+                s.run(Collections.singletonMap(inputName, tensor)).use { outputs ->
+                    val outTensor = outputs[0] as? OnnxTensor ?: return emptyList()
+                    val tInfo = outTensor.info as? TensorInfo ?: return emptyList()
+                    val fb = outTensor.floatBuffer ?: return emptyList()
+                    return decodeFlatTensor(
+                        buf = fb,
+                        dims = tInfo.shape,
                         origW = origW.toFloat(),
                         origH = origH.toFloat(),
                         scale = scale,
@@ -118,9 +207,9 @@ class OnDeviceDetector(context: Context, modelAssetName: String = "yolo11n_416.o
         }
     }
 
-    @Suppress("UNCHECKED_CAST")
-    private fun decodeYoloOutput(
-        raw: Any?,
+    private fun decodeFlatTensor(
+        buf: FloatBuffer,
+        dims: LongArray,
         origW: Float,
         origH: Float,
         scale: Float,
@@ -131,18 +220,29 @@ class OnDeviceDetector(context: Context, modelAssetName: String = "yolo11n_416.o
         iouThreshold: Float,
         targetClasses: IntArray
     ): List<OnDeviceDetection> {
-        val batch = raw as? Array<Array<FloatArray>> ?: return emptyList()
-        if (batch.isEmpty()) return emptyList()
-        val mat = batch[0]
-        if (mat.isEmpty()) return emptyList()
+        val d0: Int
+        val d1: Int
+        when (dims.size) {
+            3 -> {
+                d0 = dims[1].toInt()
+                d1 = dims[2].toInt()
+            }
+            2 -> {
+                d0 = dims[0].toInt()
+                d1 = dims[1].toInt()
+            }
+            else -> return emptyList()
+        }
+        if (d0 <= 0 || d1 <= 0) return emptyList()
 
-        // Standard Ultralytics YOLO11 ONNX layout: [84, N]
-        val rows = mat.size
-        val cols = mat[0].size
-        val transposedLayout = rows < cols && (rows == 84 || rows == 85 || rows == 5)
-        val numPred = if (transposedLayout) cols else rows
-        val numAttrs = if (transposedLayout) rows else cols
+        // Dynamically supports 80-class COCO (84 rows) and custom 1–124 class models (e.g., 6 rows)
+        val transposedLayout = d0 < d1 && d0 in 5..128
+        val numPred = if (transposedLayout) d1 else d0
+        val numAttrs = if (transposedLayout) d0 else d1
         if (numAttrs < 5) return emptyList()
+
+        buf.rewind()
+        val limit = buf.remaining()
 
         val candidatesByClass = HashMap<Int, MutableList<OnDeviceDetection>>()
         for (cid in targetClasses) candidatesByClass[cid] = ArrayList()
@@ -153,7 +253,9 @@ class OnDeviceDetector(context: Context, modelAssetName: String = "yolo11n_416.o
             for (cid in targetClasses) {
                 val attrIdx = 4 + cid
                 if (attrIdx >= numAttrs) continue
-                val sc = if (transposedLayout) mat[attrIdx][i] else mat[i][attrIdx]
+                val flatIdx = if (transposedLayout) attrIdx * numPred + i else i * numAttrs + attrIdx
+                if (flatIdx >= limit) continue
+                val sc = buf.get(flatIdx)
                 val thr = if (cid == 0) personConf else sheepConf
                 if (sc >= thr && sc > bestScore) {
                     bestScore = sc
@@ -162,10 +264,10 @@ class OnDeviceDetector(context: Context, modelAssetName: String = "yolo11n_416.o
             }
             if (bestCid < 0) continue
 
-            val cxBox = if (transposedLayout) mat[0][i] else mat[i][0]
-            val cyBox = if (transposedLayout) mat[1][i] else mat[i][1]
-            val wBox = if (transposedLayout) mat[2][i] else mat[i][2]
-            val hBox = if (transposedLayout) mat[3][i] else mat[i][3]
+            val cxBox = buf.get(if (transposedLayout) i else i * numAttrs)
+            val cyBox = buf.get(if (transposedLayout) numPred + i else i * numAttrs + 1)
+            val wBox = buf.get(if (transposedLayout) 2 * numPred + i else i * numAttrs + 2)
+            val hBox = buf.get(if (transposedLayout) 3 * numPred + i else i * numAttrs + 3)
 
             val cxOrig = (cxBox - padX) / scale
             val cyOrig = (cyBox - padY) / scale
@@ -190,7 +292,6 @@ class OnDeviceDetector(context: Context, modelAssetName: String = "yolo11n_416.o
                     bottom = y2,
                     cxNorm = cxN,
                     cyNorm = cyN,
-                    footXNorm = cxN,
                     footYNorm = y2 / origH
                 )
             )
@@ -200,7 +301,7 @@ class OnDeviceDetector(context: Context, modelAssetName: String = "yolo11n_416.o
         for ((_, list) in candidatesByClass) {
             if (list.isEmpty()) continue
             val nmsKept = applyNms(list, iouThreshold)
-            finalList.addAll(suppressNested(nmsKept, containmentThr = 0.65f))
+            finalList.addAll(suppressFragments(nmsKept))
         }
         return finalList
     }
@@ -235,15 +336,18 @@ class OnDeviceDetector(context: Context, modelAssetName: String = "yolo11n_416.o
         return kept
     }
 
-    private fun suppressNested(dets: List<OnDeviceDetection>, containmentThr: Float): List<OnDeviceDetection> {
+    // Fragment-safe containment: drops tiny inner head/leg fragments without deleting nearby lambs
+    private fun suppressFragments(
+        dets: List<OnDeviceDetection>,
+        containmentThr: Float = 0.72f,
+        fragmentRatio: Float = 0.30f
+    ): List<OnDeviceDetection> {
         val sorted = dets.sortedByDescending { it.confidence }
         val kept = ArrayList<OnDeviceDetection>()
         for (cand in sorted) {
             val areaC = max(1f, (cand.right - cand.left) * (cand.bottom - cand.top))
             var sup = false
-            var replaceIdx = -1
-            for (i in kept.indices) {
-                val prev = kept[i]
+            for (prev in kept) {
                 val ix1 = max(cand.left, prev.left)
                 val iy1 = max(cand.top, prev.top)
                 val ix2 = min(cand.right, prev.right)
@@ -251,19 +355,15 @@ class OnDeviceDetector(context: Context, modelAssetName: String = "yolo11n_416.o
                 if (ix2 > ix1 && iy2 > iy1) {
                     val inter = (ix2 - ix1) * (iy2 - iy1)
                     val areaP = max(1f, (prev.right - prev.left) * (prev.bottom - prev.top))
-                    if (inter / areaC >= containmentThr) {
+                    val ios = inter / min(areaC, areaP)
+                    val ratio = min(areaC, areaP) / max(areaC, areaP)
+                    if (ios >= containmentThr && ratio < fragmentRatio) {
                         sup = true
-                        break
-                    }
-                    if (inter / areaP >= containmentThr && cand.confidence >= 0.35f) {
-                        replaceIdx = i
                         break
                     }
                 }
             }
-            if (!sup) {
-                if (replaceIdx >= 0) kept[replaceIdx] = cand else kept.add(cand)
-            }
+            if (!sup) kept.add(cand)
         }
         return kept
     }

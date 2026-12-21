@@ -24,6 +24,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntSize
@@ -38,6 +39,7 @@ import com.sheepguard.app.ui.components.BarnCard
 import com.sheepguard.app.ui.components.formatDurationSec
 import com.sheepguard.app.ui.theme.LocalBarnColors
 import com.sheepguard.app.ui.theme.tabular
+import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
@@ -50,6 +52,7 @@ fun GateLineEditorDialog(
 ) {
     val c = LocalBarnColors.current
     val haptic = LocalHapticFeedback.current
+    val density = LocalDensity.current
     var startPt by remember(pending.uri) { mutableStateOf(NormPoint(0.10f, 0.62f)) }
     var endPt by remember(pending.uri) { mutableStateOf(NormPoint(0.95f, 0.62f)) }
     var tapStage by remember(pending.uri) { mutableIntStateOf(0) }
@@ -59,6 +62,14 @@ fun GateLineEditorDialog(
     var highAccuracy by remember(pending.uri) { mutableStateOf(true) }
     var boxSize by remember { mutableStateOf(IntSize(1, 1)) }
     var scrubMs by remember(pending.uri) { mutableLongStateOf(minOf(1000L, pending.durationMs)) }
+
+    val isVerticalGate = abs(endPt.y - startPt.y) > abs(endPt.x - startPt.x)
+    val directionLabel = when {
+        isVerticalGate && inDirection == "left_to_right" -> "الدخول: يسار ➔ يمين"
+        isVerticalGate -> "الدخول: يمين ➔ يسار"
+        inDirection == "left_to_right" -> "الدخول: أعلى ➔ أسفل"
+        else -> "الدخول: أسفل ➔ أعلى"
+    }
 
     Dialog(
         onDismissRequest = { vm.dismissPendingGateVideo() },
@@ -101,7 +112,7 @@ fun GateLineEditorDialog(
                 }
 
                 Text(
-                    "اسحب أي طرف أو منتصف الخط الأصفر مباشرة بالإصبع، أو استخدم شريط الارتفاع بالأسفل. لا يرتبط بالكاميرات.",
+                    "اسحب طرفي الخط الأصفر أو منتصفه فوق البوابة، والسهم الأخضر يحدد اتجاه الدخول.",
                     fontSize = 12.sp,
                     color = c.textMuted
                 )
@@ -126,6 +137,7 @@ fun GateLineEditorDialog(
                             .background(Color.Black)
                             .onSizeChanged { boxSize = it }
                             .pointerInput(boxSize) {
+                                val hitRadiusPx = with(density) { 36.dp.toPx() }
                                 detectDragGestures(
                                     onDragStart = { offset ->
                                         if (boxSize.width <= 1 || boxSize.height <= 1) return@detectDragGestures
@@ -138,11 +150,9 @@ fun GateLineEditorDialog(
                                         val d1 = hypot(offset.x - p1.x, offset.y - p1.y)
                                         val d2 = hypot(offset.x - p2.x, offset.y - p2.y)
                                         val dMid = hypot(offset.x - mid.x, offset.y - mid.y)
-                                        val hitRadius = 64f
                                         activeHandle = when {
-                                            d1 <= d2 && d1 <= dMid && d1 <= hitRadius -> DragHandle.START
-                                            d2 <= d1 && d2 <= dMid && d2 <= hitRadius -> DragHandle.END
-                                            dMid <= hitRadius * 1.4f -> DragHandle.CENTER
+                                            d1 <= d2 && d1 <= dMid && d1 <= hitRadiusPx -> DragHandle.START
+                                            d2 <= d1 && d2 <= dMid && d2 <= hitRadiusPx -> DragHandle.END
                                             else -> DragHandle.CENTER
                                         }
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -166,10 +176,15 @@ fun GateLineEditorDialog(
                                                 )
                                             }
                                             DragHandle.CENTER, DragHandle.NONE -> {
-                                                val ny1 = (startPt.y + dy).coerceIn(0.05f, 0.95f)
-                                                val ny2 = (endPt.y + dy).coerceIn(0.05f, 0.95f)
-                                                startPt = NormPoint((startPt.x + dx).coerceIn(0.02f, 0.98f), ny1)
-                                                endPt = NormPoint((endPt.x + dx).coerceIn(0.02f, 0.98f), ny2)
+                                                // Shared delta clamping preserves exact tilt/angle of diagonal lines
+                                                val minDy = maxOf(0.05f - startPt.y, 0.05f - endPt.y)
+                                                val maxDy = minOf(0.95f - startPt.y, 0.95f - endPt.y)
+                                                val sDy = dy.coerceIn(minDy, maxDy)
+                                                val minDx = maxOf(0.02f - startPt.x, 0.02f - endPt.x)
+                                                val maxDx = minOf(0.98f - startPt.x, 0.98f - endPt.x)
+                                                val sDx = dx.coerceIn(minDx, maxDx)
+                                                startPt = NormPoint(startPt.x + sDx, startPt.y + sDy)
+                                                endPt = NormPoint(endPt.x + sDx, endPt.y + sDy)
                                             }
                                         }
                                     },
@@ -209,24 +224,24 @@ fun GateLineEditorDialog(
                             val p1 = Offset(startPt.x * w, startPt.y * h)
                             val p2 = Offset(endPt.x * w, endPt.y * h)
                             drawLine(Color(0xFFFACC15), start = p1, end = p2, strokeWidth = 4.dp.toPx())
-                            drawCircle(Color(0x88FACC15), radius = 14.dp.toPx(), center = p1)
-                            drawCircle(Color(0xFFFACC15), radius = 7.dp.toPx(), center = p1)
-                            drawCircle(Color(0x88FACC15), radius = 14.dp.toPx(), center = p2)
-                            drawCircle(Color(0xFFFACC15), radius = 7.dp.toPx(), center = p2)
+                            drawCircle(Color(0x88FACC15), radius = 16.dp.toPx(), center = p1)
+                            drawCircle(Color(0xFFFACC15), radius = 8.dp.toPx(), center = p1)
+                            drawCircle(Color(0x88FACC15), radius = 16.dp.toPx(), center = p2)
+                            drawCircle(Color(0xFFFACC15), radius = 8.dp.toPx(), center = p2)
 
                             val mx = (p1.x + p2.x) * 0.5f
                             val my = (p1.y + p2.y) * 0.5f
-                            val isVertical = kotlin.math.abs(p2.y - p1.y) >= kotlin.math.abs(p2.x - p1.x)
+                            val isVertical = abs(p2.y - p1.y) >= abs(p2.x - p1.x)
                             val sign = if (inDirection == "left_to_right") 1f else -1f
-                            val tip = if (isVertical) Offset(mx + sign * 28.dp.toPx(), my) else Offset(mx, my + sign * 28.dp.toPx())
+                            val tip = if (isVertical) Offset(mx + sign * 30.dp.toPx(), my) else Offset(mx, my + sign * 30.dp.toPx())
                             drawLine(Color(0xFF22C55E), start = Offset(mx, my), end = tip, strokeWidth = 4.dp.toPx())
-                            drawCircle(Color(0xFF22C55E), radius = 6.dp.toPx(), center = tip)
+                            drawCircle(Color(0xFF22C55E), radius = 6.5.dp.toPx(), center = tip)
                             drawCircle(Color.White, radius = 4.dp.toPx(), center = Offset(mx, my))
                         }
                     }
                 }
 
-                // Video Time Scrubber (jump to when sheep appear in frame!)
+                // Video Time Scrubber
                 if (pending.durationMs > 1500L) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -250,7 +265,7 @@ fun GateLineEditorDialog(
                     )
                 }
 
-                val midY = ((startPt.y + endPt.y) * 0.5f).coerceIn(0.15f, 0.90f)
+                val midY = ((startPt.y + endPt.y) * 0.5f).coerceIn(0.10f, 0.92f)
                 Text(
                     "مكان الخط عمودياً: ${(midY * 100).roundToInt()}%",
                     fontSize = 12.sp,
@@ -261,11 +276,16 @@ fun GateLineEditorDialog(
                 Slider(
                     value = midY,
                     onValueChange = { y ->
-                        startPt = NormPoint(0.10f, y)
-                        endPt = NormPoint(0.95f, y)
+                        // Shift vertically while preserving custom x-endpoints and tilt
+                        val dy = y - midY
+                        val minDy = maxOf(0.05f - startPt.y, 0.05f - endPt.y)
+                        val maxDy = minOf(0.95f - startPt.y, 0.95f - endPt.y)
+                        val sDy = dy.coerceIn(minDy, maxDy)
+                        startPt = startPt.copy(y = startPt.y + sDy)
+                        endPt = endPt.copy(y = endPt.y + sDy)
                         tapStage = 0
                     },
-                    valueRange = 0.15f..0.90f
+                    valueRange = 0.10f..0.92f
                 )
 
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -273,11 +293,11 @@ fun GateLineEditorDialog(
                         onClick = {
                             inDirection = if (inDirection == "right_to_left") "left_to_right" else "right_to_left"
                         },
-                        modifier = Modifier.weight(1f).defaultMinSize(minHeight = 46.dp)
+                        modifier = Modifier.weight(1.25f).defaultMinSize(minHeight = 46.dp)
                     ) {
                         Icon(Icons.Rounded.SwapHoriz, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("عكس الاتجاه", fontSize = 12.sp)
+                        Text(directionLabel, fontSize = 11.sp, maxLines = 1)
                     }
                     OutlinedButton(
                         onClick = {
@@ -286,7 +306,7 @@ fun GateLineEditorDialog(
                             inDirection = "right_to_left"
                             tapStage = 0
                         },
-                        modifier = Modifier.weight(0.8f).defaultMinSize(minHeight = 46.dp)
+                        modifier = Modifier.weight(0.75f).defaultMinSize(minHeight = 46.dp)
                     ) {
                         Text("افتراضي", fontSize = 12.sp)
                     }
@@ -310,8 +330,8 @@ fun GateLineEditorDialog(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("فحص كل الإطارات (دقة 100%)", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = c.textPrimary)
-                        Text("أدق عدّ بدون تفويت الغنم السريع — أبطأ على الإنترنت وسريع محلياً", fontSize = 11.sp, color = c.textMuted)
+                        Text("فحص كل الإطارات (دقة قصوى)", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = c.textPrimary)
+                        Text("تتبّع أدق للغنم السريع — أوقفها للهواتف الأقدم لتسريع العدّ مرتين", fontSize = 11.sp, color = c.textMuted)
                     }
                     Switch(checked = highAccuracy, onCheckedChange = { highAccuracy = it })
                 }

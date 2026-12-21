@@ -6,13 +6,13 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
-import android.media.MediaExtractor
-import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
+import android.util.Log
 import com.sheepguard.app.data.NormPoint
 import java.io.File
+import java.util.UUID
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
@@ -31,6 +31,7 @@ data class TrackedSheep(
     var footYNorm: Float,
     var gateYNorm: Float,
     var prevCxNorm: Float? = null,
+    var prevCyNorm: Float? = null,
     var prevGateYNorm: Float? = null,
     var vxNorm: Float = 0f,
     var vyNorm: Float = 0f,
@@ -49,6 +50,11 @@ class ByteGateTracker(private val maxMissed: Int = 24) {
         val newIn: Int,
         val newOut: Int
     )
+
+    fun reset() {
+        nextId = 1
+        tracks.clear()
+    }
 
     fun update(
         detections: List<OnDeviceDetection>,
@@ -79,7 +85,7 @@ class ByteGateTracker(private val maxMissed: Int = 24) {
                     val iouVal = iou(trk, det)
                     val rawDist = hypot(det.cxNorm - trk.cxNorm, det.cyNorm - trk.cyNorm)
                     val predDist = hypot(det.cxNorm - predCx, det.cyNorm - predCy)
-                    val dist = min(rawDist, predDist)
+                    val dist = if (trk.missedFrames > 0) predDist else min(rawDist, predDist)
                     if (iouVal >= minIou || (dist <= maxDist && areaRatio in 0.35f..2.85f)) {
                         pairs.add(MatchCand(iouVal + max(0f, maxDist - dist), tid, di))
                     }
@@ -93,10 +99,11 @@ class ByteGateTracker(private val maxMissed: Int = 24) {
                 val det = detections[p.di]
                 val trk = tracks[p.tid] ?: continue
                 trk.prevCxNorm = trk.cxNorm
+                trk.prevCyNorm = trk.cyNorm
                 trk.prevGateYNorm = trk.gateYNorm
                 val steps = max(1, trk.missedFrames + 1).toFloat()
-                val instVx = (det.cxNorm - trk.cxNorm) / steps
-                val instVy = (det.cyNorm - trk.cyNorm) / steps
+                val instVx = ((det.cxNorm - trk.cxNorm) / steps).coerceIn(-0.20f, 0.20f)
+                val instVy = ((det.cyNorm - trk.cyNorm) / steps).coerceIn(-0.20f, 0.20f)
                 trk.vxNorm = 0.65f * instVx + 0.35f * trk.vxNorm
                 trk.vyNorm = 0.65f * instVy + 0.35f * trk.vyNorm
                 trk.left = det.left
@@ -112,6 +119,7 @@ class ByteGateTracker(private val maxMissed: Int = 24) {
             }
         }
 
+        // True ByteTrack: Stage 1 high conf >= 0.30, Stage 2 occluded recovery < 0.30
         val highIdx = detections.indices.filter { detections[it].confidence >= 0.30f }
         val lowIdx = detections.indices.filter { detections[it].confidence < 0.30f }
         associateStage(highIdx, minIou = 0.14f, maxDist = 0.22f)
@@ -128,7 +136,8 @@ class ByteGateTracker(private val maxMissed: Int = 24) {
         }
         toRemove.forEach { tracks.remove(it) }
 
-        for (di in detections.indices) {
+        // Only spawn new tracks from confident detections (never ghost low-conf detections)
+        for (di in highIdx) {
             if (di in matchedDet) continue
             val det = detections[di]
             if (det.classId != 18) continue
@@ -154,7 +163,7 @@ class ByteGateTracker(private val maxMissed: Int = 24) {
 
         for (trk in active) {
             val curY = if (isHorizontal) trk.gateYNorm else trk.cyNorm
-            val prevY = if (isHorizontal) trk.prevGateYNorm else null
+            val prevY = if (isHorizontal) trk.prevGateYNorm else trk.prevCyNorm
             val side = gateSide(trk.cxNorm, curY, gateStart, gateEnd, deadband = 0.025f)
             var dir: Int? = null
             if (side != null) {
@@ -271,6 +280,32 @@ object OnDeviceGateProcessor {
         val replayDir: File
     )
 
+    private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(250, 204, 21)
+        strokeWidth = 5f
+        style = Paint.Style.STROKE
+    }
+    private val boxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        strokeWidth = 3f
+        style = Paint.Style.STROKE
+    }
+    private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textSize = 22f
+        isFakeBoldText = true
+    }
+    private val hudBgPaint = Paint().apply {
+        color = Color.argb(210, 15, 23, 42)
+        style = Paint.Style.FILL
+    }
+    private val hudTxtPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textSize = 24f
+        isFakeBoldText = true
+    }
+
     fun processVideoUri(
         context: Context,
         detector: OnDeviceDetector,
@@ -280,16 +315,17 @@ object OnDeviceGateProcessor {
         inDirection: String,
         oneWay: Boolean,
         highAccuracy: Boolean,
+        isCancelled: () -> Boolean = { false },
         onProgress: (framesDone: Int, framesTotal: Int, sheepIn: Int, sheepOut: Int, elapsedSec: Double) -> Unit
     ): RunResult? {
         val tStart = System.nanoTime()
-        val jobId = "local_${System.currentTimeMillis() % 1000000}"
+        val jobId = "local_${UUID.randomUUID().toString().take(8)}"
         val replayDir = File(context.cacheDir, "replay_$jobId").apply {
             if (exists()) deleteRecursively()
             mkdirs()
         }
 
-        // Cleanup older local replay caches to stay storage-safe (keep latest 2)
+        // Cleanup older local replay caches (keep latest 2)
         context.cacheDir.listFiles { f -> f.isDirectory && f.name.startsWith("replay_local_") && f.name != replayDir.name }
             ?.sortedByDescending { it.lastModified() }
             ?.drop(1)
@@ -303,29 +339,42 @@ object OnDeviceGateProcessor {
                 retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_FRAME_COUNT)?.toIntOrNull() ?: 0
             } else 0
 
-            val tracker = ByteGateTracker(maxMissed = if (highAccuracy) 24 else 16)
+            val estFps = if (durationMs > 0 && frameCountMeta > 0) {
+                (frameCountMeta * 1000f / durationMs.toFloat()).coerceIn(10f, 60f)
+            } else 30f
+            val sampleFps = if (highAccuracy) min(estFps, 30f) else 15f
+            val maxMissedTimeScaled = max(12, (sampleFps * 0.9f).roundToInt())
+            val tracker = ByteGateTracker(maxMissed = maxMissedTimeScaled)
+
             var sheepIn = 0
             var sheepOut = 0
             var done = 0
             var replayIdx = 0
 
-            val estFps = if (durationMs > 0 && frameCountMeta > 0) {
-                (frameCountMeta * 1000f / durationMs.toFloat()).coerceIn(10f, 60f)
-            } else 30f
-            val step = if (highAccuracy) 1 else max(1, (estFps / 15f).roundToInt())
-            val estSamples = if (frameCountMeta > 0) max(1, frameCountMeta / step) else max(1, ((durationMs / 1000f) * (if (highAccuracy) 30f else 15f)).roundToInt())
-            val replayStride = max(1, ((if (highAccuracy) estFps else 15f) / 12f).roundToInt())
+            val sampleRatio = min(1f, sampleFps / estFps)
+            val estSamples = if (frameCountMeta > 0) {
+                max(1, (frameCountMeta * sampleRatio).roundToInt())
+            } else {
+                max(1, ((durationMs / 1000f) * sampleFps).roundToInt())
+            }
+            val replayStride = max(1, (sampleFps / 12f).roundToInt())
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && frameCountMeta > 0) {
-                val batchSize = 24
+                // Keep batch size small (4) to avoid decoding dozens of full-res Bitmaps into RAM (prevents OOM on older phones)
+                val batchSize = 4
                 var idx = 0
-                while (idx < frameCountMeta) {
+                var acc = 1.0f
+                while (idx < frameCountMeta && !isCancelled()) {
                     val count = min(batchSize, frameCountMeta - idx)
                     val batch = retriever.getFramesAtIndex(idx, count)
                     for (bi in batch.indices) {
-                        val absIdx = idx + bi
                         val bmp = batch[bi]
-                        if (absIdx % step == 0) {
+                        if (isCancelled()) {
+                            bmp.recycle()
+                            continue
+                        }
+                        if (acc >= 1.0f) {
+                            acc = (acc - 1.0f) + sampleRatio
                             done += 1
                             val dets = detector.detect(bmp, sheepConf = 0.22f, personConf = 0.40f, iouThreshold = 0.60f, targetClasses = intArrayOf(18))
                             val res = tracker.update(dets, gateStart, gateEnd, inDirection, oneWay)
@@ -339,16 +388,18 @@ object OnDeviceGateProcessor {
                                 val elapsed = (System.nanoTime() - tStart) / 1_000_000_000.0
                                 onProgress(done, estSamples, sheepIn, sheepOut, elapsed)
                             }
+                        } else {
+                            acc += sampleRatio
                         }
                         bmp.recycle()
                     }
                     idx += count
                 }
             } else {
-                val stepUs = if (highAccuracy) 33_333L else 66_667L
+                val stepUs = (1_000_000f / sampleFps).toLong().coerceAtLeast(33_333L)
                 val totalUs = durationMs * 1000L
                 var curUs = 0L
-                while (curUs <= totalUs) {
+                while (curUs <= totalUs && !isCancelled()) {
                     val bmp = retriever.getFrameAtTime(curUs, MediaMetadataRetriever.OPTION_CLOSEST)
                     if (bmp != null) {
                         done += 1
@@ -369,6 +420,10 @@ object OnDeviceGateProcessor {
                 }
             }
 
+            if (isCancelled()) {
+                replayDir.deleteRecursively()
+                return null
+            }
             val totalElapsed = (System.nanoTime() - tStart) / 1_000_000_000.0
             onProgress(done, max(done, estSamples), sheepIn, sheepOut, totalElapsed)
             RunResult(
@@ -381,7 +436,9 @@ object OnDeviceGateProcessor {
                 elapsedSec = (totalElapsed * 10.0).roundToInt() / 10.0,
                 replayDir = replayDir
             )
-        } catch (_: Exception) {
+        } catch (t: Throwable) {
+            Log.e("GateVideoEngine", "Video processing error: ${t.message}", t)
+            replayDir.deleteRecursively()
             null
         } finally {
             runCatching { retriever.release() }
@@ -404,24 +461,7 @@ object OnDeviceGateProcessor {
         val vis = Bitmap.createScaledBitmap(src, targetW, targetH, true)
         val canvas = Canvas(vis)
 
-        val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.rgb(250, 204, 21)
-            strokeWidth = 5f
-            style = Paint.Style.STROKE
-        }
         canvas.drawLine(gateStart.x * targetW, gateStart.y * targetH, gateEnd.x * targetW, gateEnd.y * targetH, linePaint)
-
-        val boxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            strokeWidth = 3f
-            style = Paint.Style.STROKE
-        }
-        val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL
-        }
-        val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            textSize = 22f
-            isFakeBoldText = true
-        }
 
         val isHoriz = abs(gateEnd.x - gateStart.x) >= abs(gateEnd.y - gateStart.y)
         for (trk in res.activeTracks) {
@@ -440,16 +480,10 @@ object OnDeviceGateProcessor {
             canvas.drawText("#${trk.trackId}", l, max(24f, t - 6f), textPaint)
         }
 
-        val hudBg = Paint().apply { color = Color.argb(210, 15, 23, 42); style = Paint.Style.FILL }
-        canvas.drawRect(0f, 0f, targetW.toFloat(), 44f, hudBg)
-        val hudTxt = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE
-            textSize = 24f
-            isFakeBoldText = true
-        }
+        canvas.drawRect(0f, 0f, targetW.toFloat(), 44f, hudBgPaint)
         val net = max(0, sheepIn - sheepOut)
         val label = if (oneWay) "IN: $sheepIn  |  NET: $net" else "IN: $sheepIn  OUT: $sheepOut  NET: $net"
-        canvas.drawText(label, 14f, 30f, hudTxt)
+        canvas.drawText(label, 14f, 30f, hudTxtPaint)
 
         outFile.outputStream().use { vis.compress(Bitmap.CompressFormat.JPEG, 78, it) }
         vis.recycle()

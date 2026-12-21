@@ -5,6 +5,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -65,10 +66,10 @@ fun LiveScreen(vm: MainViewModel, status: ServerStatus, counting: Boolean) {
     ) {
         if (status.cameras.size > 1) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                status.cameras.take(3).forEach { cam ->
+                status.cameras.forEach { cam ->
                     FilterChip(
                         selected = cam.id == targetId,
                         onClick = { vm.selectCamera(cam.id) },
@@ -117,10 +118,11 @@ fun LiveScreen(vm: MainViewModel, status: ServerStatus, counting: Boolean) {
             )
         }
 
+        val dynRatio = frame?.let { (it.width.toFloat() / it.height.coerceAtLeast(1).toFloat()).coerceIn(0.6f, 2.2f) } ?: (4f / 3f)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .aspectRatio(4f / 3f)
+                .aspectRatio(dynRatio)
                 .clip(RoundedCornerShape(18.dp))
                 .background(Color.Black)
                 .onSizeChanged { boxSize = it }
@@ -152,7 +154,7 @@ fun LiveScreen(vm: MainViewModel, status: ServerStatus, counting: Boolean) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Icon(Icons.Rounded.VideocamOff, contentDescription = null, tint = Color.White.copy(alpha = 0.7f), modifier = Modifier.size(34.dp))
                     Text(
-                        if (activeCam?.videoSource.isNullOrBlank()) "اربط الكاميرا أولاً من تبويب الكاميرات" else (err ?: "جاري عرض الصورة..."),
+                        if (activeCam?.videoSource.isNullOrBlank()) "اربط الكاميرا أولاً من معالج الربط" else (err ?: "جاري عرض الصورة..."),
                         color = Color.White.copy(alpha = 0.85f),
                         fontSize = 13.sp
                     )
@@ -251,7 +253,7 @@ fun LiveScreen(vm: MainViewModel, status: ServerStatus, counting: Boolean) {
                         if (roiPts.isNotEmpty() && drawMode == "roi") {
                             IconButton(
                                 onClick = { roiPts = roiPts.dropLast(1) },
-                                modifier = Modifier.size(40.dp)
+                                modifier = Modifier.size(48.dp)
                             ) {
                                 Icon(Icons.AutoMirrored.Rounded.Undo, contentDescription = "تراجع عن آخر نقطة", tint = c.textMuted)
                             }

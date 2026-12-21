@@ -1,9 +1,15 @@
 from __future__ import annotations
 
+import ipaddress
+import re
 from typing import Any, Dict, List
 import cv2
 from pydantic import BaseModel
 
+from .config import mask_url_credentials
+
+ALLOWED_BRANDS = {"hikvision", "dahua_imou", "ezviz", "tapo", "yoosee_onvif", "custom_rtsp"}
+_HOST_RE = re.compile(r"^[A-Za-z0-9.\-:\[\]]+$")
 
 CAMERA_PRESETS: List[Dict[str, Any]] = [
     {
@@ -63,17 +69,6 @@ CAMERA_PRESETS: List[Dict[str, Any]] = [
             "2) ملاحظة: بعض كاميرات 4G/V380 الرخيصة تغلق البث المحلي؛ يُنصح بربط كاميرا IP عادية مع مودم 4G (Ooredoo / Djezzy / Mobilis)."
         ),
     },
-    {
-        "id": "ip_webcam",
-        "name": "هاتف أندرويد قديم (تطبيق IP Webcam)",
-        "default_port": 8080,
-        "default_user": "",
-        "needs_channel": False,
-        "guide_ar": (
-            "1) ثبّت تطبيق IP Webcam على هاتف قديم.\n"
-            "2) اضغط Start server داخل التطبيق، ثم أدخل عنوان IP الظاهر على شاشة الهاتف (بدون كلمة مرور)."
-        ),
-    },
 ]
 
 
@@ -92,34 +87,62 @@ class CameraBuildRequest(BaseModel):
     create_new: bool = False
 
 
+def _sanitize_host(raw_ip: str) -> str:
+    host = raw_ip.strip()
+    if not host:
+        raise ValueError("عنوان IP أو النطاق فارغ")
+    if "://" in host:
+        raise ValueError("أدخل عنوان IP فقط بدون البروتوكول")
+    if any(ch in host for ch in ("/", "@", "?", "#", " ", "\\")):
+        raise ValueError("عنوان IP يحتوي على رموز غير صالحة")
+    if not _HOST_RE.match(host):
+        raise ValueError("صيغة عنوان الكاميرا غير صالحة")
+    try:
+        ip_obj = ipaddress.ip_address(host.strip("[]"))
+        if ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_unspecified:
+            raise ValueError("عنوان IP غير مسموح به لأسباب أمنية")
+    except ValueError as exc:
+        if "أسباب أمنية" in str(exc):
+            raise
+    return host
+
+
 def build_camera_url(req: CameraBuildRequest) -> str:
-    ip = req.ip.strip()
-    user = req.username.strip()
-    pwd = req.password.strip()
+    brand = req.brand.strip().lower()
+    if brand not in ALLOWED_BRANDS:
+        raise ValueError(f"نوع كاميرا غير مدعوم: {req.brand}")
+    if brand == "custom_rtsp":
+        raw = req.ip.strip()
+        if not raw.lower().startswith(("rtsp://", "rtsps://", "http://", "https://")):
+            raise ValueError("رابط البث المخصص يجب أن يبدأ بـ rtsp:// أو http://")
+        return raw
+
+    ip = _sanitize_host(req.ip)
+    port = max(1, min(65535, int(req.port or 554)))
+    ch = max(1, min(64, int(req.channel or 1)))
+    user = req.username.strip().replace("@", "").replace("/", "")
+    pwd = req.password.strip().replace("@", "%40").replace("/", "%2F")
     auth = f"{user}:{pwd}@" if user and pwd else (f"{user}@" if user else "")
-    ch = max(1, req.channel)
     is_sub = req.quality == "sub"
 
-    if req.brand == "hikvision":
+    if brand == "hikvision":
         stream_id = f"{ch}02" if is_sub else f"{ch}01"
-        return f"rtsp://{auth}{ip}:{req.port}/Streaming/Channels/{stream_id}"
-    if req.brand == "dahua_imou":
+        return f"rtsp://{auth}{ip}:{port}/Streaming/Channels/{stream_id}"
+    if brand == "dahua_imou":
         subtype = 1 if is_sub else 0
-        return f"rtsp://{auth}{ip}:{req.port}/cam/realmonitor?channel={ch}&subtype={subtype}"
-    if req.brand == "ezviz":
-        return f"rtsp://{auth}{ip}:{req.port}/h264_stream"
-    if req.brand == "tapo":
+        return f"rtsp://{auth}{ip}:{port}/cam/realmonitor?channel={ch}&subtype={subtype}"
+    if brand == "ezviz":
+        return f"rtsp://{auth}{ip}:{port}/h264_stream"
+    if brand == "tapo":
         stream_name = "stream2" if is_sub else "stream1"
-        return f"rtsp://{auth}{ip}:{req.port}/{stream_name}"
-    if req.brand == "yoosee_onvif":
-        return f"rtsp://{auth}{ip}:{req.port}/onvif1"
-    if req.brand == "ip_webcam":
-        port = req.port or 8080
-        return f"http://{ip}:{port}/video"
-    return ip
+        return f"rtsp://{auth}{ip}:{port}/{stream_name}"
+    if brand == "yoosee_onvif":
+        return f"rtsp://{auth}{ip}:{port}/onvif1"
+    raise ValueError(f"نوع كاميرا غير مدعوم: {req.brand}")
 
 
 def test_camera_url(url: str) -> Dict[str, Any]:
+    masked = mask_url_credentials(url)
     cap = cv2.VideoCapture(url)
     cap.set(cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 4000)
     cap.set(cv2.CAP_PROP_READ_TIMEOUT_MSEC, 4000)
@@ -127,7 +150,7 @@ def test_camera_url(url: str) -> Dict[str, Any]:
         cap.release()
         return {
             "ok": False,
-            "url": url,
+            "url": masked,
             "message": "تعذّر فتح البث — تأكد من عنوان IP والمنفذ وكلمة المرور واتصال الشبكة",
         }
     ok, frame = cap.read()
@@ -135,13 +158,13 @@ def test_camera_url(url: str) -> Dict[str, Any]:
     if not ok or frame is None:
         return {
             "ok": False,
-            "url": url,
+            "url": masked,
             "message": "تم الاتصال بالمنفذ لكن لم يصل أي إطار فيديو — تأكد من رقم القناة أو صيغة RTSP",
         }
     h, w = frame.shape[:2]
     return {
         "ok": True,
-        "url": url,
+        "url": masked,
         "width": w,
         "height": h,
         "message": f"نجح الاتصال بالكاميرا بنجاح (الدقة: {w}×{h})",

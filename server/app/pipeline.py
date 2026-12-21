@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 import threading
 import time
+import uuid
 from typing import Any, Dict, List, Optional
 
 import cv2
@@ -15,6 +16,7 @@ from .config import (
     GateLine,
     MODELS_DIR,
     is_cloud_cpu_only,
+    mask_url_credentials,
     normalize_camera_role,
     save_config,
 )
@@ -34,7 +36,6 @@ class DetectorManager:
         self._lock = threading.Lock()
         self.cfg = cfg
         self.detector = self._build(cfg)
-        self._fast_gate_det: Optional[OnnxYoloDetector] = None
 
     def _build(self, cfg: AppConfig):
         if cfg.detector_backend in ("gpu_rtdetr", "gpu_yolo11m"):
@@ -132,35 +133,8 @@ class DetectorManager:
         gate_conf = min(app_cfg.conf_threshold, 0.22)
         gate_iou = max(app_cfg.iou_threshold, 0.60)
         with self._lock:
-            if is_cloud_cpu_only():
-                onnx_416 = MODELS_DIR / "yolo11n_416.onnx"
-                if self._fast_gate_det is None and onnx_416.exists():
-                    self._fast_gate_det = OnnxYoloDetector(
-                        model_path=str(onnx_416),
-                        input_size=416,
-                        conf_threshold=gate_conf,
-                        person_conf_threshold=app_cfg.person_conf_threshold,
-                        iou_threshold=gate_iou,
-                        auto_night_enhance=app_cfg.auto_night_enhance,
-                    )
-                if self._fast_gate_det is not None and self._fast_gate_det.is_ready:
-                    return self._fast_gate_det.detect(
-                        frame_bgr,
-                        gate_conf,
-                        app_cfg.person_conf_threshold,
-                        gate_iou,
-                        target_classes=(18,),
-                    )
             if not self.detector.is_ready:
                 return []
-            if isinstance(self.detector, HighAccuracyGpuDetector):
-                return self.detector.detect(
-                    frame_bgr,
-                    gate_conf,
-                    app_cfg.person_conf_threshold,
-                    gate_iou,
-                    target_classes=(18,),
-                )
             return self.detector.detect(
                 frame_bgr,
                 gate_conf,
@@ -408,7 +382,7 @@ class CameraWorker:
                 "dense_flock_mode": c.dense_flock_mode,
                 "point_mode": c.point_mode,
                 "roi_y_min": c.roi_y_min,
-                "video_source": c.video_source,
+                "video_source": mask_url_credentials(c.video_source),
                 "armed": c.armed,
                 "live_sheep": self.live_sheep,
                 "sheep_in": self.total_in,
@@ -574,6 +548,12 @@ class CameraWorker:
                 time.sleep(0.8)
                 continue
 
+            if not (cam_cfg.video_source or "").strip():
+                self.status_text = "unconfigured"
+                self._release_capture()
+                time.sleep(2.0)
+                continue
+
             if self._cap is None and self._static_image is None:
                 self.status_text = "connecting"
                 self._cap = self._open_capture(cam_cfg.video_source)
@@ -631,8 +611,7 @@ class CameraWorker:
 
             ai_interval = 1.0 / max(0.5, app_cfg.target_ai_fps)
             if (now - self._last_ai_time) < ai_interval:
-                if not cam_cfg.video_source.startswith(("rtsp://", "http://", "https://")) and not cam_cfg.video_source.isdigit():
-                    time.sleep(0.03)
+                time.sleep(0.03)
                 continue
 
             self._last_ai_time = now
@@ -714,11 +693,9 @@ class CameraWorker:
                             },
                         }
                     )
-                    threading.Thread(
-                        target=self.manager.notifier.send_external_alert,
-                        args=(app_cfg, f"إنذار سرقة - {cam_cfg.name}", msg, snap_name),
-                        daemon=True,
-                    ).start()
+                    self.manager.notifier.submit_external_alert(
+                        app_cfg, f"إنذار سرقة - {cam_cfg.name}", msg, snap_name
+                    )
 
                 if changed or self.manager.notifier.client_count > 0:
                     self.manager.broadcast_status()
@@ -941,7 +918,7 @@ class MultiCameraManager:
     ) -> Dict[str, Any]:
         worker = self.get_worker(cam_id) if (bind_camera or cam_id) else None
         target_cam_id = worker.cam_cfg.id if (worker is not None and bind_camera) else (cam_id or "")
-        job_id = f"gate_{int(time.time() * 1000) % 1000000}"
+        job_id = f"gate_{int(time.time() * 1000) % 1000000}_{uuid.uuid4().hex[:6]}"
         job: Dict[str, Any] = {
             "job_id": job_id,
             "camera_id": target_cam_id,
@@ -1068,8 +1045,8 @@ class MultiCameraManager:
             total_src = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
 
             sample_fps = min(src_fps, 30.0) if high_accuracy else 15.0
-            step = max(1, int(round(src_fps / max(1.0, sample_fps))))
-            est_samples = max(1, total_src // step) if total_src > 0 else 0
+            sample_ratio = min(1.0, sample_fps / max(1.0, src_fps))
+            est_samples = max(1, int(round(total_src * sample_ratio))) if total_src > 0 else 0
             replay_stride = max(1, int(round(sample_fps / 12.0)))
             replay_fps = min(12.0, sample_fps / replay_stride)
             with self._lock:
@@ -1098,7 +1075,7 @@ class MultiCameraManager:
             motion_gate = MotionGate()
             sheep_in = 0
             sheep_out = 0
-            frame_idx = 0
+            sample_acc = 1.0
             samples_done = 0
             last_frame: Optional[np.ndarray] = None
             last_res: Optional[AnalysisResult] = None
@@ -1115,17 +1092,16 @@ class MultiCameraManager:
                 ok, frame = cap.read()
                 if not ok or frame is None:
                     break
-                if frame_idx % step != 0:
-                    frame_idx += 1
+                if sample_acc < 1.0:
+                    sample_acc += sample_ratio
                     continue
-                frame_idx += 1
+                sample_acc = (sample_acc - 1.0) + sample_ratio
                 samples_done += 1
                 last_frame = frame
 
                 crossed_now = False
                 moved, _ = motion_gate.check(frame, self.cfg.motion_threshold)
-                has_active_tracks = len(tracker._tracks) > 0
-                if moved or has_active_tracks or samples_done == 1:
+                if moved or tracker.has_active_tracks or samples_done == 1:
                     dets = self.detector_mgr.infer_gate_frame(frame, self.cfg)
                     res = tracker.update(dets, rule_cfg)
                     last_res = res

@@ -18,11 +18,9 @@ data class GateJobStatus(
     val sheepOut: Int = 0,
     val netEntered: Int = 0,
     val elapsedSec: Double = 0.0,
-    val bindCamera: Boolean = false,
     val highAccuracy: Boolean = true,
     val onDevice: Boolean = false,
     val localReplayDir: String? = null,
-    val snapshotFilename: String? = null,
     val replayReady: Boolean = false,
     val message: String = ""
 ) {
@@ -41,6 +39,15 @@ data class PendingGateVideo(
     val durationMs: Long = 0L
 )
 
+data class PhotoPreviewResult(
+    val uri: Uri,
+    val localCount: Int,
+    val annotatedBitmap: Bitmap,
+    val cloudCount: Int? = null,
+    val upgradingCloud: Boolean = false,
+    val note: String = ""
+)
+
 data class FlockHistoryEntry(
     val id: String,
     val timestampMs: Long,
@@ -48,7 +55,8 @@ data class FlockHistoryEntry(
     val sheepIn: Int = 0,
     val sheepOut: Int = 0,
     val targetFlock: Int = 0,
-    val sourceKind: String = "video", // "video" | "photo" | "live"
+    val sourceKind: String = "video", // "video" | "photo" | "live" | "manual"
+    val sessionTag: String = "مساء", // "صباح" | "مساء" | "حر"
     val label: String = ""
 )
 
@@ -60,31 +68,32 @@ data class CameraInfo(
     val videoSource: String = "",
     val armed: Boolean = true,
     val pointMode: Boolean = true,
-    val denseFlockMode: Boolean = false,
     val liveSheep: Int = 0,
     val sheepIn: Int = 0,
     val sheepOut: Int = 0,
     val intruderActive: Boolean = false,
     val recordingActive: Boolean = false,
     val recordingElapsedSec: Double = 0.0,
-    val gateInDirection: String = "left_to_right",
+    val gateInDirection: String = "right_to_left",
     val gateOneWay: Boolean = false
 )
 
 data class OnDemandCountResult(
     val ok: Boolean,
     val count: Int = 0,
-    val inferenceMs: Double = 0.0,
     val source: String = "",
-    val model: String = "",
     val message: String = ""
+)
+
+data class ServerConfigMeta(
+    val ntfyTopicUrl: String = "",
+    val roiYMin: Double = 0.0,
+    val videoSource: String = ""
 )
 
 data class ServerStatus(
     val status: String = "disconnected",
-    val modelReady: Boolean = false,
     val modalConfigured: Boolean = false,
-    val detectorBackend: String = "gpu_rtdetr",
     val denseFlockMode: Boolean = false,
     val pointMode: Boolean = true,
     val roiYMin: Double = 0.0,
@@ -93,15 +102,10 @@ data class ServerStatus(
     val liveSheep: Int = 0,
     val sheepIn: Int = 0,
     val sheepOut: Int = 0,
-    val barnBalance: Int = 0,
     val intruderActive: Boolean = false,
-    val motionDetected: Boolean = false,
-    val lastInferenceMs: Double = 0.0,
-    val aiFramesProcessed: Int = 0,
-    val aiFramesSkipped: Int = 0,
     val recordingActive: Boolean = false,
     val recordingElapsedSec: Double = 0.0,
-    val gateInDirection: String = "left_to_right",
+    val gateInDirection: String = "right_to_left",
     val gateOneWay: Boolean = false,
     val activeGateJob: GateJobStatus? = null,
     val cameras: List<CameraInfo> = emptyList()

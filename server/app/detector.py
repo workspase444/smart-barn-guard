@@ -16,14 +16,51 @@ TARGET_CLASSES = {
 }
 
 
+def enhance_low_light(
+    image: np.ndarray,
+    roi_y_min: float = 0.0,
+    enable_gamma: bool = False,
+) -> np.ndarray:
+    """
+    ROI-aware BT.601 median luma check + IR-safe denoise + CLAHE.
+    Avoids false skips from bright skies/windows and preserves monochrome IR recall.
+    """
+    h, _ = image.shape[:2]
+    y0 = max(0, min(h - 1, int(h * max(roi_y_min, 0.35 if roi_y_min <= 0.0 else roi_y_min))))
+    sample = image[y0:, ::4]
+    if sample.size == 0:
+        return image
+    sat_mean = float(cv2.cvtColor(sample, cv2.COLOR_BGR2HSV)[:, :, 1].mean())
+    gray = cv2.cvtColor(sample, cv2.COLOR_BGR2GRAY)
+    p50 = float(np.median(gray))
+    is_ir = sat_mean < 14.0
+    if p50 >= (95.0 if is_ir else 100.0):
+        return image
+
+    proc = image
+    if is_ir:
+        proc = cv2.medianBlur(proc, 3)
+        clahe = cv2.createCLAHE(clipLimit=1.6, tileGridSize=(8, 8))
+    else:
+        if enable_gamma and p50 < 78.0:
+            lut = np.array([min(255, int(((i / 255.0) ** 0.78) * 255.0)) for i in range(256)], dtype=np.uint8)
+            proc = cv2.LUT(proc, lut)
+        clahe = cv2.createCLAHE(clipLimit=2.1, tileGridSize=(8, 8))
+
+    lab = cv2.cvtColor(proc, cv2.COLOR_BGR2LAB)
+    l_ch, a_ch, b_ch = cv2.split(lab)
+    return cv2.cvtColor(cv2.merge((clahe.apply(l_ch), a_ch, b_ch)), cv2.COLOR_LAB2BGR)
+
+
 def _merge_boxes_nms_and_containment(
     candidates: List["Detection"],
     sheep_thr: float,
     person_thr: float,
     iou_thr: float,
-    containment_thr: float = 0.65,
+    containment_thr: float = 0.72,
+    fragment_area_ratio: float = 0.30,
 ) -> List["Detection"]:
-    """Applies class-aware NMS plus containment suppression to avoid tile-edge duplicates."""
+    """Applies class-aware NMS plus fragment-safe containment suppression (preserves lambs)."""
     merged: List[Detection] = []
     for target_cid in TARGET_CLASSES:
         cls_cands = [c for c in candidates if c.class_id == target_cid]
@@ -41,34 +78,27 @@ def _merge_boxes_nms_and_containment(
             idx = int(raw_idx[0]) if isinstance(raw_idx, (list, tuple, np.ndarray)) else int(raw_idx)
             kept_cands.append(cls_cands[idx])
 
-        # Sort high-confidence first and drop smaller sub-boxes (e.g. sheep head) contained inside body boxes
+        # Drop only tiny sub-box fragments inside larger detections, keeping overlapping lambs intact
         kept_cands.sort(key=lambda d: d.confidence, reverse=True)
         final_cls: List[Detection] = []
         for cand in kept_cands:
             x1, y1, x2, y2 = cand.bbox
             area_c = max(1, (x2 - x1) * (y2 - y1))
             suppressed = False
-            replace_idx: Optional[int] = None
-            for idx_k, kept in enumerate(final_cls):
+            for kept in final_cls:
                 kx1, ky1, kx2, ky2 = kept.bbox
-                ix1 = max(x1, kx1)
-                iy1 = max(y1, ky1)
-                ix2 = min(x2, kx2)
-                iy2 = min(y2, ky2)
+                ix1, iy1 = max(x1, kx1), max(y1, ky1)
+                ix2, iy2 = min(x2, kx2), min(y2, ky2)
                 if ix2 > ix1 and iy2 > iy1:
                     inter = (ix2 - ix1) * (iy2 - iy1)
                     area_k = max(1, (kx2 - kx1) * (ky2 - ky1))
-                    if inter / float(area_c) >= containment_thr:
+                    ios = inter / float(min(area_c, area_k))
+                    area_ratio = min(area_c, area_k) / float(max(area_c, area_k))
+                    if ios >= containment_thr and area_ratio < fragment_area_ratio:
                         suppressed = True
                         break
-                    if inter / float(area_k) >= containment_thr and cand.confidence >= 0.35:
-                        replace_idx = idx_k
-                        break
             if not suppressed:
-                if replace_idx is not None:
-                    final_cls[replace_idx] = cand
-                else:
-                    final_cls.append(cand)
+                final_cls.append(cand)
         merged.extend(final_cls)
     return merged
 
@@ -204,17 +234,98 @@ class OnnxYoloDetector:
         canvas[pad_y : pad_y + nh, pad_x : pad_x + nw] = resized
         return canvas, scale, float(pad_x), float(pad_y)
 
-    def _enhance_night_if_needed(self, image: np.ndarray) -> np.ndarray:
+    def _enhance_night_if_needed(self, image: np.ndarray, roi_y_min: float = 0.0) -> np.ndarray:
         if not self.auto_night_enhance:
             return image
-        # Fast mean brightness check on strided subsample (< 0.1 ms)
-        mean_luma = float(image[::8, ::8].mean())
-        if mean_luma >= 95.0:
-            return image
-        lab = cv2.cvtColor(image, cv2.COLOR_BGR2LAB)
-        l_ch, a_ch, b_ch = cv2.split(lab)
-        l_enh = self._clahe.apply(l_ch)
-        return cv2.cvtColor(cv2.merge((l_enh, a_ch, b_ch)), cv2.COLOR_LAB2BGR)
+        return enhance_low_light(image, roi_y_min=roi_y_min, enable_gamma=True)
+
+    def _run_raw_single(
+        self,
+        proc_frame: np.ndarray,
+        sheep_thr: float,
+        person_thr: float,
+        min_thr: float,
+        target_ids: List[int],
+        ox: int = 0,
+        oy: int = 0,
+        full_w: int = 0,
+        full_h: int = 0,
+    ) -> List[Detection]:
+        if self.session is None:
+            return []
+        fh = full_h or proc_frame.shape[0]
+        fw = full_w or proc_frame.shape[1]
+
+        img_padded, scale, pad_x, pad_y = self._letterbox(proc_frame)
+        rgb = cv2.cvtColor(img_padded, cv2.COLOR_BGR2RGB)
+        blob = np.transpose(rgb, (2, 0, 1)).astype(np.float32) / 255.0
+        blob = np.expand_dims(blob, axis=0)
+
+        outputs = self.session.run(None, {self.input_name: blob})
+        pred = outputs[0]
+        if pred.ndim == 3:
+            pred = pred[0]
+
+        # Standard Ultralytics YOLO ONNX output: (4 + C, N) -> transpose to (N, 4 + C)
+        if pred.shape[0] < pred.shape[1] and 5 <= pred.shape[0] <= 128:
+            pred = pred.T
+
+        if pred.shape[1] < 6:
+            return []
+
+        boxes_xywh = pred[:, :4]
+        class_scores = pred[:, 4:]
+        valid_ids = [cid for cid in target_ids if cid < class_scores.shape[1]]
+        if not valid_ids:
+            return []
+
+        target_scores = class_scores[:, valid_ids]
+        best_idx = np.argmax(target_scores, axis=1)
+        best_scores = target_scores[np.arange(len(target_scores)), best_idx]
+
+        mask = best_scores >= min_thr
+        if not np.any(mask):
+            return []
+
+        filtered_boxes = boxes_xywh[mask]
+        filtered_scores = best_scores[mask]
+        filtered_classes = [valid_ids[i] for i in best_idx[mask]]
+
+        detections: List[Detection] = []
+        cx = (filtered_boxes[:, 0] - pad_x) / scale
+        cy = (filtered_boxes[:, 1] - pad_y) / scale
+        bw = filtered_boxes[:, 2] / scale
+        bh = filtered_boxes[:, 3] / scale
+        x1_arr = cx - bw / 2.0
+        y1_arr = cy - bh / 2.0
+
+        for idx, cid in enumerate(filtered_classes):
+            sc = float(filtered_scores[idx])
+            req_thr = person_thr if cid == 0 else sheep_thr
+            if sc < req_thr:
+                continue
+            bx, by, w_box, h_box = float(x1_arr[idx]), float(y1_arr[idx]), float(bw[idx]), float(bh[idx])
+            ix1 = max(0, min(fw - 1, int(round(bx)) + ox))
+            iy1 = max(0, min(fh - 1, int(round(by)) + oy))
+            ix2 = max(0, min(fw - 1, int(round(bx + w_box)) + ox))
+            iy2 = max(0, min(fh - 1, int(round(by + h_box)) + oy))
+            if ix2 <= ix1 or iy2 <= iy1:
+                continue
+            cx_norm = ((ix1 + ix2) * 0.5) / fw
+            cy_norm = ((iy1 + iy2) * 0.5) / fh
+            detections.append(
+                Detection(
+                    class_id=cid,
+                    label=TARGET_CLASSES[cid],
+                    confidence=sc,
+                    bbox=(ix1, iy1, ix2, iy2),
+                    cx_norm=cx_norm,
+                    cy_norm=cy_norm,
+                    foot_x_norm=cx_norm,
+                    foot_y_norm=iy2 / fh,
+                )
+            )
+        return detections
 
     def detect(
         self,
@@ -226,7 +337,35 @@ class OnnxYoloDetector:
     ) -> List[Detection]:
         if self.session is None:
             return []
+        target_ids = [cid for cid in TARGET_CLASSES if target_classes is None or cid in target_classes]
+        if not target_ids:
+            return []
 
+        sheep_thr = conf_threshold if conf_threshold is not None else self.conf_threshold
+        person_thr = person_conf_threshold if person_conf_threshold is not None else self.person_conf_threshold
+        min_thr = min([person_thr if c == 0 else sheep_thr for c in target_ids])
+        iou_thr = iou_threshold if iou_threshold is not None else self.iou_threshold
+
+        proc_frame = self._enhance_night_if_needed(frame_bgr)
+        cands = self._run_raw_single(proc_frame, sheep_thr, person_thr, min_thr, target_ids)
+        return _merge_boxes_nms_and_containment(
+            cands,
+            sheep_thr=sheep_thr,
+            person_thr=person_thr,
+            iou_thr=iou_thr,
+        )
+
+    def detect_tiled(
+        self,
+        frame_bgr: np.ndarray,
+        conf_threshold: Optional[float] = None,
+        person_conf_threshold: Optional[float] = None,
+        iou_threshold: Optional[float] = None,
+        target_classes: Optional[Tuple[int, ...]] = None,
+    ) -> List[Detection]:
+        """Higher-recall mode for dense/large flocks: single enhancement + full-frame + 2x2 tiles."""
+        if self.session is None:
+            return []
         target_ids = [cid for cid in TARGET_CLASSES if target_classes is None or cid in target_classes]
         if not target_ids:
             return []
@@ -238,161 +377,27 @@ class OnnxYoloDetector:
         orig_h, orig_w = frame_bgr.shape[:2]
 
         proc_frame = self._enhance_night_if_needed(frame_bgr)
-        img_padded, scale, pad_x, pad_y = self._letterbox(proc_frame)
-        rgb = cv2.cvtColor(img_padded, cv2.COLOR_BGR2RGB)
-        blob = np.transpose(rgb, (2, 0, 1)).astype(np.float32) / 255.0
-        blob = np.expand_dims(blob, axis=0)
-
-        outputs = self.session.run(None, {self.input_name: blob})
-        pred = outputs[0]
-
-        if pred.ndim == 3:
-            pred = pred[0]
-
-        # Standard Ultralytics YOLO11/YOLOv8 ONNX output: (84, N) -> transpose to (N, 84)
-        if pred.shape[0] < pred.shape[1] and pred.shape[0] in (84, 85):
-            pred = pred.T
-
-        if pred.shape[1] < 6:
-            return []
-
-        boxes_xywh = pred[:, :4]
-        class_scores = pred[:, 4:]
-
-        target_scores = class_scores[:, target_ids]
-        best_idx = np.argmax(target_scores, axis=1)
-        best_scores = target_scores[np.arange(len(target_scores)), best_idx]
-
-        mask = best_scores >= min_thr
-        if not np.any(mask):
-            return []
-
-        filtered_boxes = boxes_xywh[mask]
-        filtered_scores = best_scores[mask]
-        filtered_classes = [target_ids[i] for i in best_idx[mask]]
-
-        # Apply per-class confidence threshold before NMS
-        keep_indices = [
-            i for i, (cid, sc) in enumerate(zip(filtered_classes, filtered_scores))
-            if sc >= (person_thr if cid == 0 else sheep_thr)
-        ]
-        if not keep_indices:
-            return []
-
-        filtered_boxes = filtered_boxes[keep_indices]
-        filtered_scores = filtered_scores[keep_indices]
-        filtered_classes = [filtered_classes[i] for i in keep_indices]
-
-        # Convert center xywh (in letterbox space) -> top-left xywh in original image
-        cx = (filtered_boxes[:, 0] - pad_x) / scale
-        cy = (filtered_boxes[:, 1] - pad_y) / scale
-        bw = filtered_boxes[:, 2] / scale
-        bh = filtered_boxes[:, 3] / scale
-        x1 = cx - bw / 2.0
-        y1 = cy - bh / 2.0
-
-        nms_boxes = np.stack([x1, y1, bw, bh], axis=1).tolist()
-
-        # Class-aware NMS so a sheep box never suppresses an overlapping person (thief)
-        detections: List[Detection] = []
-        for target_cid in target_ids:
-            cls_pos = [i for i, c in enumerate(filtered_classes) if c == target_cid]
-            if not cls_pos:
-                continue
-            cls_boxes = [nms_boxes[i] for i in cls_pos]
-            cls_scores = [float(filtered_scores[i]) for i in cls_pos]
-            cls_thr = person_thr if target_cid == 0 else sheep_thr
-            indices = cv2.dnn.NMSBoxes(cls_boxes, cls_scores, cls_thr, iou_thr)
-            if len(indices) == 0:
-                continue
-
-            for raw_idx in indices:
-                sub_idx = int(raw_idx[0]) if isinstance(raw_idx, (list, tuple, np.ndarray)) else int(raw_idx)
-                score = cls_scores[sub_idx]
-                bx, by, w_box, h_box = cls_boxes[sub_idx]
-                ix1 = max(0, min(orig_w - 1, int(round(bx))))
-                iy1 = max(0, min(orig_h - 1, int(round(by))))
-                ix2 = max(0, min(orig_w - 1, int(round(bx + w_box))))
-                iy2 = max(0, min(orig_h - 1, int(round(by + h_box))))
-
-                if ix2 <= ix1 or iy2 <= iy1:
-                    continue
-
-                cx_norm = ((ix1 + ix2) * 0.5) / orig_w
-                cy_norm = ((iy1 + iy2) * 0.5) / orig_h
-                foot_x_norm = cx_norm
-                foot_y_norm = iy2 / orig_h
-
-                detections.append(
-                    Detection(
-                        class_id=target_cid,
-                        label=TARGET_CLASSES[target_cid],
-                        confidence=score,
-                        bbox=(ix1, iy1, ix2, iy2),
-                        cx_norm=cx_norm,
-                        cy_norm=cy_norm,
-                        foot_x_norm=foot_x_norm,
-                        foot_y_norm=foot_y_norm,
-                    )
-                )
-
-        return _merge_boxes_nms_and_containment(
-            detections,
-            sheep_thr=sheep_thr,
-            person_thr=person_thr,
-            iou_thr=iou_thr,
-            containment_thr=0.65,
-        )
-
-    def detect_tiled(
-        self,
-        frame_bgr: np.ndarray,
-        conf_threshold: Optional[float] = None,
-        person_conf_threshold: Optional[float] = None,
-        iou_threshold: Optional[float] = None,
-        target_classes: Optional[Tuple[int, ...]] = None,
-    ) -> List[Detection]:
-        """
-        Higher-recall mode for dense/large flocks: runs full-frame + 2x2 overlapping tiles
-        and merges detections with class-aware NMS.
-        """
-        if self.session is None:
-            return []
-
-        sheep_thr = conf_threshold if conf_threshold is not None else self.conf_threshold
-        person_thr = person_conf_threshold if person_conf_threshold is not None else self.person_conf_threshold
-        iou_thr = iou_threshold if iou_threshold is not None else self.iou_threshold
-        orig_h, orig_w = frame_bgr.shape[:2]
-
         candidates: List[Detection] = []
-        candidates.extend(self.detect(frame_bgr, sheep_thr, person_thr, iou_thr, target_classes=target_classes))
+        candidates.extend(self._run_raw_single(proc_frame, sheep_thr, person_thr, min_thr, target_ids))
 
         mw = max(1, int(orig_w * 0.58))
         mh = max(1, int(orig_h * 0.58))
         offsets = [(0, 0), (orig_w - mw, 0), (0, orig_h - mh), (orig_w - mw, orig_h - mh)]
         for ox, oy in offsets:
-            tile = frame_bgr[oy : oy + mh, ox : ox + mw]
-            for d in self.detect(tile, sheep_thr, person_thr, iou_thr, target_classes=target_classes):
-                x1, y1, x2, y2 = d.bbox
-                nx1 = max(0, min(orig_w - 1, x1 + ox))
-                ny1 = max(0, min(orig_h - 1, y1 + oy))
-                nx2 = max(0, min(orig_w - 1, x2 + ox))
-                ny2 = max(0, min(orig_h - 1, y2 + oy))
-                if nx2 <= nx1 or ny2 <= ny1:
-                    continue
-                candidates.append(
-                    Detection(
-                        class_id=d.class_id,
-                        label=d.label,
-                        confidence=d.confidence,
-                        bbox=(nx1, ny1, nx2, ny2),
-                        cx_norm=((nx1 + nx2) * 0.5) / orig_w,
-                        cy_norm=((ny1 + ny2) * 0.5) / orig_h,
-                        foot_x_norm=((nx1 + nx2) * 0.5) / orig_w,
-                        foot_y_norm=ny2 / orig_h,
-                    )
+            tile = proc_frame[oy : oy + mh, ox : ox + mw]
+            candidates.extend(
+                self._run_raw_single(
+                    tile,
+                    sheep_thr,
+                    person_thr,
+                    min_thr,
+                    target_ids,
+                    ox=ox,
+                    oy=oy,
+                    full_w=orig_w,
+                    full_h=orig_h,
                 )
-
+            )
         return _merge_boxes_nms_and_containment(
             candidates,
             sheep_thr=sheep_thr,
@@ -459,44 +464,26 @@ class HighAccuracyGpuDetector:
         else:
             self.input_size = input_size
 
-    def _enhance_night_if_needed(self, image: np.ndarray) -> np.ndarray:
+    def _enhance_night_if_needed(self, image: np.ndarray, roi_y_min: float = 0.0) -> np.ndarray:
         if not self.auto_night_enhance:
             return image
-        if float(image[::8, ::8].mean()) >= 95.0:
-            return image
-        lab = cv2.cvtColor(image, cv2.COLOR_BGR2LAB)
-        l_ch, a_ch, b_ch = cv2.split(lab)
-        return cv2.cvtColor(cv2.merge((self._clahe.apply(l_ch), a_ch, b_ch)), cv2.COLOR_LAB2BGR)
+        # Empirically avoid gamma warping on color RT-DETR frames; apply clean IR denoise/CLAHE
+        return enhance_low_light(image, roi_y_min=roi_y_min, enable_gamma=False)
 
-    def _run_raw(
+    def _extract_ultralytics_boxes(
         self,
-        img: np.ndarray,
-        imgsz: int,
+        res,
+        target_ids: List[int],
         sheep_thr: float,
         person_thr: float,
-        ox: int = 0,
-        oy: int = 0,
-        orig_w: int = 0,
-        orig_h: int = 0,
-        target_classes: Optional[Tuple[int, ...]] = None,
+        ox: int,
+        oy: int,
+        w_full: int,
+        h_full: int,
     ) -> List[Detection]:
-        if self.model is None:
-            return []
-        target_ids = [cid for cid in TARGET_CLASSES if target_classes is None or cid in target_classes]
-        if not target_ids:
-            return []
-        min_thr = min([person_thr if c == 0 else sheep_thr for c in target_ids])
-        res = self.model.predict(
-            img,
-            imgsz=imgsz,
-            conf=min_thr,
-            classes=target_ids,
-            half=self.use_half,
-            verbose=False,
-        )[0]
-        h_full = orig_h or img.shape[0]
-        w_full = orig_w or img.shape[1]
         out: List[Detection] = []
+        if res.boxes is None:
+            return out
         for box in res.boxes:
             cid = int(box.cls[0])
             sc = float(box.conf[0])
@@ -526,6 +513,40 @@ class HighAccuracyGpuDetector:
             )
         return out
 
+    def _run_raw_batch(
+        self,
+        images: List[np.ndarray],
+        offsets: List[Tuple[int, int]],
+        imgsz: int,
+        sheep_thr: float,
+        person_thr: float,
+        iou_thr: float,
+        orig_w: int,
+        orig_h: int,
+        target_classes: Optional[Tuple[int, ...]] = None,
+    ) -> List[Detection]:
+        if self.model is None or not images:
+            return []
+        target_ids = [cid for cid in TARGET_CLASSES if target_classes is None or cid in target_classes]
+        if not target_ids:
+            return []
+        min_thr = min([person_thr if c == 0 else sheep_thr for c in target_ids])
+        results = self.model.predict(
+            images,
+            imgsz=imgsz,
+            conf=min_thr,
+            iou=iou_thr,
+            classes=target_ids,
+            max_det=250,
+            batch=len(images),
+            half=self.use_half,
+            verbose=False,
+        )
+        out: List[Detection] = []
+        for (ox, oy), res in zip(offsets, results):
+            out.extend(self._extract_ultralytics_boxes(res, target_ids, sheep_thr, person_thr, ox, oy, orig_w, orig_h))
+        return out
+
     def detect(
         self,
         frame_bgr: np.ndarray,
@@ -542,8 +563,8 @@ class HighAccuracyGpuDetector:
         iou_thr = iou_threshold if iou_threshold is not None else self.iou_threshold
         h, w = frame_bgr.shape[:2]
         y_start = max(0, min(h - 10, int(h * roi_y_min)))
-        crop = self._enhance_night_if_needed(frame_bgr[y_start:h, 0:w])
-        cands = self._run_raw(crop, self.input_size, sheep_thr, person_thr, ox=0, oy=y_start, orig_w=w, orig_h=h, target_classes=target_classes)
+        crop = self._enhance_night_if_needed(frame_bgr[y_start:h, 0:w], roi_y_min=0.0)
+        cands = self._run_raw_batch([crop], [(0, y_start)], self.input_size, sheep_thr, person_thr, iou_thr, w, h, target_classes=target_classes)
         return _merge_boxes_nms_and_containment(cands, sheep_thr, person_thr, iou_thr)
 
     def detect_tiled(
@@ -566,20 +587,20 @@ class HighAccuracyGpuDetector:
         y_start = max(0, min(h - 10, int(h * roi_y_min)))
         roi_h = h - y_start
 
-        cands: List[Detection] = []
-        # Enhance night/shadow contrast on the cropped pen region (excluding bright sky)
-        roi_crop = self._enhance_night_if_needed(frame_bgr[y_start:h, 0:w])
-        cands.extend(self._run_raw(roi_crop, self.input_size, sheep_thr, person_thr, ox=0, oy=y_start, orig_w=w, orig_h=h, target_classes=target_classes))
+        roi_crop = self._enhance_night_if_needed(frame_bgr[y_start:h, 0:w], roi_y_min=0.0)
+        cands = self._run_raw_batch([roi_crop], [(0, y_start)], self.input_size, sheep_thr, person_thr, iou_thr, w, h, target_classes=target_classes)
 
-        # Overlapping tiles focused on barn floor for distant/crowded sheep
         tile_w = min(w, max(64, int(w / max(1, cols) * 1.25)))
         tile_h = min(roi_h, max(64, int(roi_h / max(1, rows) * 1.25)))
         x_steps = [int(i * (w - tile_w) / max(1, cols - 1)) for i in range(cols)] if cols > 1 else [0]
         y_steps = [y_start + int(j * (roi_h - tile_h) / max(1, rows - 1)) for j in range(rows)] if rows > 1 else [y_start]
 
+        tiles: List[np.ndarray] = []
+        tile_offsets: List[Tuple[int, int]] = []
         for yt in y_steps:
             for xt in x_steps:
-                tile = roi_crop[yt - y_start : min(h, yt + tile_h) - y_start, xt : min(w, xt + tile_w)]
-                cands.extend(self._run_raw(tile, 640, sheep_thr, person_thr, ox=xt, oy=yt, orig_w=w, orig_h=h, target_classes=target_classes))
+                tiles.append(roi_crop[yt - y_start : min(h, yt + tile_h) - y_start, xt : min(w, xt + tile_w)])
+                tile_offsets.append((xt, yt))
+        cands.extend(self._run_raw_batch(tiles, tile_offsets, 640, sheep_thr, person_thr, iou_thr, w, h, target_classes=target_classes))
 
         return _merge_boxes_nms_and_containment(cands, sheep_thr, person_thr, iou_thr)

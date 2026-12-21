@@ -1,28 +1,25 @@
 from __future__ import annotations
 
 import asyncio
-import base64
+import hmac
+import logging
 import os
-import shutil
-import threading
 import time
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Dict, Optional
 
 import cv2
 import httpx
-import numpy as np
 from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
 from .cameras import CAMERA_PRESETS, CameraBuildRequest, build_camera_url, test_camera_url
 from .config import (
     AppConfig,
-    BASE_DIR,
     CameraConfig,
     DATA_DIR,
     GateLine,
@@ -30,12 +27,20 @@ from .config import (
     Point,
     SNAPSHOTS_DIR,
     ensure_dirs,
+    is_safe_external_https_url,
     load_config,
+    mask_config_for_response,
+    prune_old_files,
     resolve_modal_config_url,
 )
 from .database import Database
 from .notifier import Notifier
 from .pipeline import MultiCameraManager
+
+logger = logging.getLogger("smart_barn.api")
+
+MAX_IMAGE_BYTES = 12 * 1024 * 1024  # 12 MB
+MAX_VIDEO_BYTES = 80 * 1024 * 1024  # 80 MB
 
 ensure_dirs()
 cfg = load_config()
@@ -52,24 +57,62 @@ async def lifespan(app: FastAPI):
     manager.stop()
 
 
-app = FastAPI(title="Sheep Guard & Counter Multi-Camera Server", version="2.0.0", lifespan=lifespan)
+app = FastAPI(title="Sheep Guard & Counter Multi-Camera Server", version="2.1.0", lifespan=lifespan)
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+_cors_origins = [o.strip() for o in os.environ.get("CORS_ORIGINS", "").split(",") if o.strip()]
+if _cors_origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_cors_origins,
+        allow_methods=["GET", "POST", "PUT", "DELETE"],
+        allow_headers=["Authorization", "Content-Type"],
+    )
+
+
+def _api_auth_token() -> str:
+    return os.environ.get("API_AUTH_TOKEN", "").strip()
+
+
+def _is_valid_bearer(supplied_header: str) -> bool:
+    expected = _api_auth_token()
+    if not expected:
+        return True
+    raw = (supplied_header or "").strip()
+    token = raw[7:].strip() if raw.lower().startswith("bearer ") else ""
+    return bool(token) and hmac.compare_digest(token, expected)
+
+
+@app.middleware("http")
+async def auth_middleware(request: Request, call_next):
+    if request.url.path in ("/", "/health") or request.method == "OPTIONS":
+        return await call_next(request)
+    if not _is_valid_bearer(request.headers.get("authorization", "")):
+        return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
+    return await call_next(request)
+
+
+async def _save_upload_capped(upload: UploadFile, dest: Path, max_bytes: int) -> None:
+    written = 0
+    try:
+        with dest.open("wb") as out:
+            while True:
+                chunk = await upload.read(256 * 1024)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > max_bytes:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"حجم الملف يتجاوز الحد المسموح ({max_bytes // (1024 * 1024)} MB)",
+                    )
+                out.write(chunk)
+    except HTTPException:
+        dest.unlink(missing_ok=True)
+        raise
 
 
 class ArmedUpdate(BaseModel):
     armed: bool
-
-
-class DeviceRegister(BaseModel):
-    token: str
-    platform: str = "android"
-    device_name: str = ""
 
 
 class ModeUpdate(BaseModel):
@@ -92,20 +135,9 @@ class CreateCameraRequest(BaseModel):
     roi_y_min: float = 0.0
 
 
-WEB_DIST_DIR = BASE_DIR.parent / "web" / "dist"
-if (WEB_DIST_DIR / "assets").exists():
-    app.mount("/assets", StaticFiles(directory=str(WEB_DIST_DIR / "assets")), name="react-assets")
-
-
-@app.get("/", response_class=HTMLResponse)
+@app.get("/")
 def index():
-    react_index = WEB_DIST_DIR / "index.html"
-    if react_index.exists():
-        return HTMLResponse(react_index.read_text(encoding="utf-8"))
-    html_path = BASE_DIR / "static" / "index.html"
-    if not html_path.exists():
-        return HTMLResponse("<h1>Sheep Guard Server Running</h1>")
-    return HTMLResponse(html_path.read_text(encoding="utf-8"))
+    return {"service": "smart-barn-guard", "status": "ok", "version": "2.1.0"}
 
 
 def _resolve_modal_url() -> str:
@@ -114,29 +146,17 @@ def _resolve_modal_url() -> str:
 
 @app.get("/health")
 def health_check():
+    ready = manager.detector_mgr.is_ready
     modal_url = _resolve_modal_url()
-    cams = manager.list_cameras_status()
     return {
-        "status": "ok",
+        "status": "ok" if ready else "degraded",
         "service": "smart-barn-guard",
         "backend": manager.cfg.detector_backend,
-        "model_ready": manager.detector_mgr.is_ready,
+        "model_ready": ready,
         "modal_configured": bool(modal_url),
         "config_sync_configured": bool(resolve_modal_config_url(modal_url)),
-        "thief_detection": "MotionGate + YOLO11n ONNX (CPU)",
-        "cameras_total": len(cams),
-        "cameras_thief": sum(1 for c in cams if c.get("role") in ("thief", "gate", "both")),
-        "cameras_count": sum(1 for c in cams if c.get("role") in ("count", "barn", "both")),
+        "auth_required": bool(_api_auth_token()),
     }
-
-
-@app.get("/api/export-config-env")
-def export_config_env():
-    """Returns compact JSON string suitable for optional Render CAMERAS_CONFIG_JSON env var."""
-    cams = [c.model_dump() for c in manager.cfg.cameras]
-    import json
-
-    return {"cameras_count": len(cams), "CAMERAS_CONFIG_JSON": json.dumps(cams, ensure_ascii=False)}
 
 
 @app.get("/api/status")
@@ -148,13 +168,30 @@ def get_status():
 
 @app.get("/api/config")
 def get_config():
-    return manager.cfg.model_dump()
+    return mask_config_for_response(manager.cfg)
 
 
 @app.post("/api/config")
 def update_config(new_cfg: AppConfig):
+    for field_name, url_val in (
+        ("ntfy_topic_url", new_cfg.ntfy_topic_url),
+        ("webhook_url", new_cfg.webhook_url),
+        ("modal_count_url", new_cfg.modal_count_url),
+    ):
+        if url_val and not is_safe_external_https_url(url_val):
+            raise HTTPException(status_code=400, detail=f"رابط غير صالح أو غير آمن في {field_name} (يجب أن يكون HTTPS عاماً)")
+
+    # Keep model_path pinned inside MODELS_DIR
+    try:
+        resolved_model = Path(new_cfg.model_path).resolve()
+        models_root = MODELS_DIR.resolve()
+        if not str(resolved_model).startswith(str(models_root)):
+            new_cfg = new_cfg.model_copy(update={"model_path": manager.cfg.model_path})
+    except Exception:
+        new_cfg = new_cfg.model_copy(update={"model_path": manager.cfg.model_path})
+
     manager.update_global_config(new_cfg)
-    return {"ok": True, "config": manager.cfg.model_dump()}
+    return {"ok": True, "config": mask_config_for_response(manager.cfg)}
 
 
 @app.post("/api/armed")
@@ -178,7 +215,7 @@ def reset_all_counts():
 
 @app.post("/api/mode")
 def update_global_mode(payload: ModeUpdate):
-    updates = {}
+    updates: Dict[str, Any] = {}
     if payload.detector_backend is not None:
         updates["detector_backend"] = payload.detector_backend
         if payload.detector_backend == "gpu_rtdetr":
@@ -193,13 +230,13 @@ def update_global_mode(payload: ModeUpdate):
 
     updated_cams = []
     for c in manager.cfg.cameras:
-        cu = {}
+        cu: Dict[str, Any] = {}
         if payload.dense_flock_mode is not None:
             cu["dense_flock_mode"] = payload.dense_flock_mode
         if payload.point_mode is not None:
             cu["point_mode"] = payload.point_mode
         if payload.roi_y_min is not None:
-            cu["roi_y_min"] = max(0.0, min(0.8, payload.roi_y_min))
+            cu["roi_y_min"] = max(0.0, min(0.85, payload.roi_y_min))
         updated_cams.append(c.model_copy(update=cu))
 
     if payload.dense_flock_mode is not None:
@@ -207,7 +244,7 @@ def update_global_mode(payload: ModeUpdate):
     if payload.point_mode is not None:
         updates["point_mode"] = payload.point_mode
     if payload.roi_y_min is not None:
-        updates["roi_y_min"] = max(0.0, min(0.8, payload.roi_y_min))
+        updates["roi_y_min"] = max(0.0, min(0.85, payload.roi_y_min))
     updates["cameras"] = updated_cams
 
     new_cfg = manager.cfg.model_copy(update=updates)
@@ -224,19 +261,34 @@ def list_cameras():
 
 @app.post("/api/cameras")
 def create_camera(req: CreateCameraRequest):
-    cam_id = f"cam_{int(time.time() * 1000) % 100000}"
+    src = req.video_source.strip()
+    if src and not src.lower().startswith(("rtsp://", "rtsps://", "http://", "https://")) and not src.isdigit():
+        # Allow files inside DATA_DIR only (never arbitrary system file paths)
+        try:
+            resolved = Path(src).resolve()
+            if not str(resolved).startswith(str(DATA_DIR.resolve())):
+                raise HTTPException(status_code=400, detail="مصدر الفيديو غير مسموح به")
+        except HTTPException:
+            raise
+        except Exception:
+            raise HTTPException(status_code=400, detail="مصدر الفيديو غير صالح")
+
+    cam_id = f"cam_{uuid.uuid4().hex[:8]}"
     cam = CameraConfig(
         id=cam_id,
         name=req.name.strip() or f"كاميرا {len(manager.workers) + 1}",
         role=req.role,
-        video_source=req.video_source.strip(),
+        video_source=src,
         armed=req.armed,
         point_mode=req.point_mode,
         dense_flock_mode=req.dense_flock_mode,
-        roi_y_min=req.roi_y_min,
+        roi_y_min=max(0.0, min(0.85, req.roi_y_min)),
     )
     created = manager.add_camera(cam)
-    return {"ok": True, "camera": created.model_dump()}
+    out = created.model_dump()
+    from .config import mask_url_credentials
+    out["video_source"] = mask_url_credentials(out.get("video_source", ""))
+    return {"ok": True, "camera": out}
 
 
 @app.put("/api/cameras/{cam_id}")
@@ -244,7 +296,10 @@ def update_camera(cam_id: str, new_cam: CameraConfig):
     updated = manager.update_camera(cam_id, new_cam)
     if updated is None:
         raise HTTPException(status_code=404, detail="Camera not found")
-    return {"ok": True, "camera": updated.model_dump()}
+    out = updated.model_dump()
+    from .config import mask_url_credentials
+    out["video_source"] = mask_url_credentials(out.get("video_source", ""))
+    return {"ok": True, "camera": out}
 
 
 @app.delete("/api/cameras/{cam_id}")
@@ -276,13 +331,13 @@ def set_camera_mode(cam_id: str, payload: ModeUpdate):
         raise HTTPException(status_code=404, detail="Camera not found")
     if payload.detector_backend is not None:
         update_global_mode(ModeUpdate(detector_backend=payload.detector_backend))
-    cu = {}
+    cu: Dict[str, Any] = {}
     if payload.dense_flock_mode is not None:
         cu["dense_flock_mode"] = payload.dense_flock_mode
     if payload.point_mode is not None:
         cu["point_mode"] = payload.point_mode
     if payload.roi_y_min is not None:
-        cu["roi_y_min"] = max(0.0, min(0.8, payload.roi_y_min))
+        cu["roi_y_min"] = max(0.0, min(0.85, payload.roi_y_min))
     if payload.role is not None:
         cu["role"] = payload.role
     if payload.gate_in_direction in ("left_to_right", "right_to_left") or payload.gate_one_way is not None:
@@ -304,17 +359,29 @@ async def _run_on_demand_count(
     model_name: str,
     cam_id: Optional[str],
     apply_to_worker: bool,
+    roi_y_min: float = 0.0,
+    conf: Optional[float] = None,
 ) -> Dict[str, Any]:
     modal_url = _resolve_modal_url()
     worker = manager.get_counting_worker(cam_id) if apply_to_worker else None
+    eff_roi = max(0.0, min(0.85, roi_y_min if roi_y_min > 0.0 else (worker.cam_cfg.roi_y_min if worker else manager.cfg.roi_y_min)))
+    eff_conf = max(0.10, min(0.90, float(conf if conf is not None else manager.cfg.conf_threshold)))
 
     if modal_url:
+        modal_tok = os.environ.get("MODAL_AUTH_TOKEN", "").strip()
+        headers = {"Authorization": f"Bearer {modal_tok}"} if modal_tok else {}
         async with httpx.AsyncClient(timeout=120.0) as client:
             try:
                 resp = await client.post(
                     modal_url,
                     files={"file": ("frame.jpg", img_bytes, "image/jpeg")},
-                    params={"use_sahi": str(use_sahi).lower(), "model_name": model_name},
+                    params={
+                        "use_sahi": str(use_sahi).lower(),
+                        "model_name": model_name,
+                        "roi_y_min": f"{eff_roi:.3f}",
+                        "conf": f"{eff_conf:.2f}",
+                    },
+                    headers=headers,
                 )
             except httpx.RequestError as exc:
                 raise HTTPException(status_code=502, detail=f"تعذر الاتصال بخدمة Modal: {exc}") from exc
@@ -333,12 +400,13 @@ async def _run_on_demand_count(
 
 
 @app.post("/count")
-@app.post("/api/count")
 async def count_sheep_on_demand(
     request: Request,
     use_sahi: bool = True,
     model_name: str = "rtdetr-l",
     camera_id: Optional[str] = None,
+    roi_y_min: float = 0.0,
+    conf: Optional[float] = None,
 ):
     content_type = (request.headers.get("content-type") or "").lower()
     img_bytes = b""
@@ -348,15 +416,28 @@ async def count_sheep_on_demand(
         form = await request.form()
         upload = form.get("file") or form.get("image")
         if upload is not None and hasattr(upload, "read"):
-            img_bytes = await upload.read()
+            img_bytes = await upload.read(MAX_IMAGE_BYTES + 1)
         if "use_sahi" in form:
             use_sahi = str(form["use_sahi"]).strip().lower() not in ("0", "false", "no")
         if "model_name" in form and str(form["model_name"]).strip():
             model_name = str(form["model_name"]).strip()
         if "camera_id" in form and str(form["camera_id"]).strip():
             camera_id = str(form["camera_id"]).strip()
+        if "roi_y_min" in form:
+            try:
+                roi_y_min = float(form["roi_y_min"])
+            except ValueError:
+                pass
+        if "conf" in form:
+            try:
+                conf = float(form["conf"])
+            except ValueError:
+                pass
     elif content_type.startswith(("image/", "application/octet-stream")):
         img_bytes = await request.body()
+
+    if len(img_bytes) > MAX_IMAGE_BYTES:
+        raise HTTPException(status_code=413, detail="حجم الصورة يتجاوز الحد الأقصى (12 MB)")
 
     if not img_bytes:
         worker = manager.get_counting_worker(camera_id)
@@ -375,6 +456,8 @@ async def count_sheep_on_demand(
         model_name=model_name,
         cam_id=camera_id,
         apply_to_worker=from_camera or bool(camera_id),
+        roi_y_min=roi_y_min,
+        conf=conf,
     )
 
 
@@ -396,6 +479,7 @@ async def count_camera_on_demand(
         model_name=model_name,
         cam_id=cam_id,
         apply_to_worker=True,
+        roi_y_min=worker.cam_cfg.roi_y_min,
     )
 
 
@@ -432,7 +516,7 @@ def stop_camera_recording(cam_id: str):
 
 
 @app.post("/api/gate/count-video")
-def upload_and_count_gate_video(
+async def upload_and_count_gate_video(
     file: UploadFile = File(...),
     camera_id: Optional[str] = Form(None),
     gate_start_x: float = Form(0.10),
@@ -445,10 +529,10 @@ def upload_and_count_gate_video(
 ):
     videos_dir = DATA_DIR / "videos"
     videos_dir.mkdir(parents=True, exist_ok=True)
-    suffix = Path(file.filename or "gate_entry.mp4").suffix or ".mp4"
-    dest = videos_dir / f"gate_upload_{int(time.time() * 1000) % 1000000}{suffix}"
-    with dest.open("wb") as f:
-        shutil.copyfileobj(file.file, f)
+    raw_ext = Path(file.filename or "gate_entry.mp4").suffix.lower()
+    suffix = raw_ext if raw_ext in (".mp4", ".mov", ".mkv", ".avi", ".webm") else ".mp4"
+    dest = videos_dir / f"gate_upload_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}{suffix}"
+    await _save_upload_capped(file, dest, MAX_VIDEO_BYTES)
     in_dir = gate_in_direction if gate_in_direction in ("left_to_right", "right_to_left") else "right_to_left"
     custom_line = GateLine(
         enabled=True,
@@ -527,11 +611,14 @@ def get_camera_presets():
 
 @app.post("/api/cameras/build-and-test")
 def build_and_test_camera(req: CameraBuildRequest):
-    url = build_camera_url(req)
+    try:
+        url = build_camera_url(req)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     res = test_camera_url(url)
     if res["ok"] and req.apply_immediately:
         if req.create_new:
-            cam_id = f"cam_{int(time.time() * 1000) % 100000}"
+            cam_id = f"cam_{uuid.uuid4().hex[:8]}"
             new_cam = CameraConfig(
                 id=cam_id,
                 name=req.camera_name.strip() or f"كاميرا {len(manager.workers) + 1}",
@@ -556,13 +643,14 @@ def build_and_test_camera(req: CameraBuildRequest):
 
 
 @app.post("/api/upload-video")
-def upload_test_video(file: UploadFile = File(...), camera_id: Optional[str] = None):
+async def upload_test_video(file: UploadFile = File(...), camera_id: Optional[str] = None):
     videos_dir = DATA_DIR / "videos"
     videos_dir.mkdir(parents=True, exist_ok=True)
-    safe_name = Path(file.filename or "test_video.mp4").name
-    dest = videos_dir / safe_name
-    with dest.open("wb") as f:
-        shutil.copyfileobj(file.file, f)
+    raw_ext = Path(file.filename or "test_video.mp4").suffix.lower()
+    suffix = raw_ext if raw_ext in (".mp4", ".mov", ".mkv", ".avi", ".webm") else ".mp4"
+    dest = videos_dir / f"cam_upload_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}{suffix}"
+    await _save_upload_capped(file, dest, MAX_VIDEO_BYTES)
+    prune_old_files(videos_dir, "cam_upload_*", keep=3)
 
     w = manager.get_worker(camera_id)
     if w is not None:
@@ -575,47 +663,6 @@ def list_events(limit: int = 50, event_type: Optional[str] = None, camera_id: Op
     return {"events": db.get_events(limit=limit, event_type=event_type, camera_id=camera_id)}
 
 
-@app.post("/api/edge/intruder-alert")
-def push_edge_intruder_alert(
-    file: UploadFile = File(...),
-    camera_name: str = Form("هاتف الحراسة"),
-    intruder_count: int = Form(1),
-):
-    raw = file.file.read()
-    arr = np.frombuffer(raw, dtype=np.uint8)
-    frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-    if frame is None:
-        raise HTTPException(status_code=400, detail="صورة غير صالحة")
-    snap_name = manager.notifier.save_snapshot(frame, prefix="edge_thief")
-    msg = f"تحذير [{camera_name}]! تم رصد شخص داخل الحظيرة (العدد: {intruder_count})"
-    event_id = db.add_event(
-        "thief_alert",
-        msg,
-        snapshot_filename=snap_name,
-        metadata={"intruder_count": intruder_count, "source": "edge_phone"},
-        camera_id="edge_phone",
-    )
-    manager.notifier.broadcast_from_thread(
-        {
-            "type": "thief_alert",
-            "data": {
-                "id": event_id,
-                "camera_id": "edge_phone",
-                "camera_name": camera_name,
-                "message": msg,
-                "snapshot_filename": snap_name,
-                "timestamp": time.time(),
-            },
-        }
-    )
-    threading.Thread(
-        target=manager.notifier.send_external_alert,
-        args=(manager.cfg, f"إنذار سرقة - {camera_name}", msg, snap_name),
-        daemon=True,
-    ).start()
-    return {"ok": True, "event_id": event_id, "snapshot_filename": snap_name, "message": msg}
-
-
 @app.get("/api/snapshots/{filename}")
 def get_snapshot(filename: str):
     safe = Path(filename).name
@@ -623,12 +670,6 @@ def get_snapshot(filename: str):
     if not path.exists():
         raise HTTPException(status_code=404, detail="Snapshot not found")
     return FileResponse(str(path), media_type="image/jpeg")
-
-
-@app.post("/api/devices/register")
-def register_device(payload: DeviceRegister):
-    db.register_device(payload.token, payload.platform, payload.device_name)
-    return {"ok": True}
 
 
 def _stream_mjpeg_for_worker(cam_id: Optional[str] = None):
@@ -665,44 +706,15 @@ def camera_video_stream(cam_id: str):
     return _stream_mjpeg_for_worker(cam_id)
 
 
-@app.get("/api/cameras/{cam_id}/frame.jpg")
-def camera_single_frame(cam_id: str):
-    worker = manager.get_worker(cam_id)
-    if worker is None:
-        raise HTTPException(status_code=404, detail="Camera not found")
-    jpeg, _ = worker.get_latest_jpeg()
-    if jpeg is None:
-        raise HTTPException(status_code=404, detail="No frame ready yet")
-    return Response(content=jpeg, media_type="image/jpeg")
-
-
-@app.websocket("/ws/stream/{cam_id}")
-async def camera_ws_stream(ws: WebSocket, cam_id: str):
-    worker = manager.get_worker(cam_id)
-    await ws.accept()
-    if worker is None:
-        await ws.close(code=1008)
-        return
-    worker.add_viewer()
-    last_seq = -1
-    try:
-        while True:
-            jpeg, seq = worker.get_latest_jpeg()
-            if jpeg is not None and seq != last_seq:
-                last_seq = seq
-                b64 = base64.b64encode(jpeg).decode("ascii")
-                await ws.send_text(b64)
-            await asyncio.sleep(0.15)
-    except WebSocketDisconnect:
-        pass
-    except Exception:
-        pass
-    finally:
-        worker.remove_viewer()
-
-
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket):
+    tok = ws.query_params.get("token", "").strip()
+    hdr = ws.headers.get("authorization", "")
+    expected = _api_auth_token()
+    if expected and not ((tok and hmac.compare_digest(tok, expected)) or _is_valid_bearer(hdr)):
+        await ws.close(code=1008)
+        return
+
     await notifier.connect(ws)
     try:
         await ws.send_json({"type": "status", "data": manager.get_summary_status()})

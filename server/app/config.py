@@ -1,12 +1,17 @@
 from __future__ import annotations
 
 import importlib.util
+import ipaddress
 import json
+import logging
 import os
 import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit, urlunsplit
 from pydantic import BaseModel, Field
+
+logger = logging.getLogger("smart_barn.config")
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
@@ -26,6 +31,60 @@ def is_cloud_cpu_only() -> bool:
     has_torch = importlib.util.find_spec("torch") is not None
     has_ultralytics = importlib.util.find_spec("ultralytics") is not None
     return not (has_torch and has_ultralytics)
+
+
+def mask_url_credentials(url: str) -> str:
+    """Redacts embedded username/password from rtsp:// or http:// URLs for safe API responses."""
+    raw = (url or "").strip()
+    if not raw or "://" not in raw:
+        return raw
+    try:
+        parts = urlsplit(raw)
+        if parts.username is None and parts.password is None:
+            return raw
+        host = parts.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        port = f":{parts.port}" if parts.port else ""
+        masked_netloc = f"***@{host}{port}"
+        return urlunsplit((parts.scheme, masked_netloc, parts.path, parts.query, ""))
+    except Exception:
+        return raw
+
+
+def is_safe_external_https_url(url: str) -> bool:
+    """Allows empty string or public HTTPS URLs only, blocking loopback/private SSRF targets."""
+    raw = (url or "").strip()
+    if not raw:
+        return True
+    try:
+        parts = urlsplit(raw)
+        if parts.scheme.lower() != "https" or not parts.hostname:
+            return False
+        host = parts.hostname.strip().lower()
+        if host in ("localhost", "localhost.localdomain") or host.endswith(".local") or host.endswith(".internal"):
+            return False
+        try:
+            ip = ipaddress.ip_address(host)
+            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
+                return False
+        except ValueError:
+            pass
+        return True
+    except Exception:
+        return False
+
+
+def prune_old_files(directory: Path, pattern: str, keep: int) -> None:
+    """Deletes oldest files matching pattern past retention cap to keep Render/local disk bounded."""
+    try:
+        if not directory.exists():
+            return
+        files = sorted(directory.glob(pattern), key=lambda p: p.stat().st_mtime, reverse=True)
+        for old in files[max(0, keep):]:
+            old.unlink(missing_ok=True)
+    except Exception as exc:
+        logger.debug("prune_old_files skipped: %s", exc)
 
 
 def normalize_camera_role(role: str) -> str:
@@ -48,7 +107,7 @@ class GateLine(BaseModel):
     enabled: bool = True
     start: Point = Field(default_factory=lambda: Point(x=0.5, y=0.15))
     end: Point = Field(default_factory=lambda: Point(x=0.5, y=0.85))
-    in_direction: str = "left_to_right"
+    in_direction: str = "right_to_left"
     one_way: bool = False
 
 
@@ -92,7 +151,6 @@ class AppConfig(BaseModel):
     target_ai_fps: float = 4.0
     motion_gate_enabled: bool = True
     motion_threshold: float = 0.008
-    heartbeat_interval_sec: float = 5.0
 
     # Intruder / Thief detection defaults
     armed: bool = True
@@ -110,6 +168,15 @@ class AppConfig(BaseModel):
     modal_count_url: str = ""
 
 
+def mask_config_for_response(cfg: AppConfig) -> Dict[str, Any]:
+    """Serializes AppConfig safely with RTSP credentials redacted."""
+    data = cfg.model_dump()
+    data["video_source"] = mask_url_credentials(data.get("video_source", ""))
+    for cam in data.get("cameras", []):
+        cam["video_source"] = mask_url_credentials(cam.get("video_source", ""))
+    return data
+
+
 def resolve_modal_config_url(modal_count_url: str = "") -> str:
     explicit = os.environ.get("MODAL_CONFIG_URL", "").strip()
     if explicit:
@@ -118,6 +185,11 @@ def resolve_modal_config_url(modal_count_url: str = "") -> str:
     if "--count-sheep." in count_url:
         return count_url.replace("--count-sheep.", "--barn-config-sync.")
     return ""
+
+
+def _modal_auth_headers() -> Dict[str, str]:
+    tok = os.environ.get("MODAL_AUTH_TOKEN", "").strip()
+    return {"Authorization": f"Bearer {tok}"} if tok else {}
 
 
 def _remote_sync_enabled(modal_count_url: str = "") -> bool:
@@ -130,13 +202,15 @@ def _fetch_remote_config(sync_url: str) -> Optional[Dict[str, Any]]:
     try:
         import httpx
 
-        resp = httpx.post(sync_url, json={"action": "get"}, timeout=15.0)
+        resp = httpx.post(sync_url, json={"action": "get"}, headers=_modal_auth_headers(), timeout=6.0)
         if resp.status_code == 200:
             data = resp.json()
             if data.get("ok") and data.get("found") and isinstance(data.get("config"), dict):
                 return data["config"]
-    except Exception:
-        pass
+        else:
+            logger.warning("Remote config sync returned status %s", resp.status_code)
+    except Exception as exc:
+        logger.warning("Failed to fetch remote config from Modal: %s", exc)
     return None
 
 
@@ -160,9 +234,16 @@ def _schedule_remote_sync(sync_url: str, cfg_dict: Dict[str, Any]) -> None:
                     _SYNC_WORKER_ACTIVE = False
                     return
             try:
-                httpx.post(sync_url, json={"action": "set", "config": payload}, timeout=15.0)
-            except Exception:
-                pass
+                resp = httpx.post(
+                    sync_url,
+                    json={"action": "set", "config": payload},
+                    headers=_modal_auth_headers(),
+                    timeout=10.0,
+                )
+                if resp.status_code >= 400:
+                    logger.warning("Remote config push rejected (%s)", resp.status_code)
+            except Exception as exc:
+                logger.warning("Remote config push failed: %s", exc)
 
     threading.Thread(target=_worker, name="ModalConfigSync", daemon=True).start()
 
@@ -191,6 +272,23 @@ def load_config() -> AppConfig:
         except Exception:
             cfg = AppConfig()
 
+    env_modal = os.environ.get("MODAL_COUNT_URL", "").strip()
+    if env_modal:
+        cfg.modal_count_url = env_modal
+
+    # Modal persistent config takes precedence over CAMERAS_CONFIG_JSON seed env var so farmer edits survive Render restarts
+    if not loaded_from_source and _remote_sync_enabled(cfg.modal_count_url):
+        sync_url = resolve_modal_config_url(cfg.modal_count_url)
+        remote_raw = _fetch_remote_config(sync_url)
+        if remote_raw:
+            try:
+                cfg = AppConfig(**remote_raw)
+                if env_modal:
+                    cfg.modal_count_url = env_modal
+                loaded_from_source = True
+            except Exception:
+                pass
+
     if not loaded_from_source:
         env_cams_raw = os.environ.get("CAMERAS_CONFIG_JSON", "").strip()
         if env_cams_raw:
@@ -200,20 +298,6 @@ def load_config() -> AppConfig:
                     cfg = AppConfig(cameras=[CameraConfig(**c) for c in parsed])
                 elif isinstance(parsed, dict):
                     cfg = AppConfig(**parsed)
-                loaded_from_source = True
-            except Exception:
-                pass
-
-    env_modal = os.environ.get("MODAL_COUNT_URL", "").strip()
-    if env_modal:
-        cfg.modal_count_url = env_modal
-
-    if not loaded_from_source and _remote_sync_enabled(cfg.modal_count_url):
-        sync_url = resolve_modal_config_url(cfg.modal_count_url)
-        remote_raw = _fetch_remote_config(sync_url)
-        if remote_raw:
-            try:
-                cfg = AppConfig(**remote_raw)
                 if env_modal:
                     cfg.modal_count_url = env_modal
                 loaded_from_source = True

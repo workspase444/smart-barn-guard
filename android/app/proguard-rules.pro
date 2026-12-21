@@ -1,0 +1,4 @@
+-keep class ai.onnxruntime.** { *; }
+-dontwarn ai.onnxruntime.**
+-dontwarn okhttp3.**
+-dontwarn okio.**

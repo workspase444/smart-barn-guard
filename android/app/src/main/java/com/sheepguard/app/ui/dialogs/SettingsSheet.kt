@@ -9,6 +9,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.NetworkCheck
+import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -16,6 +18,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.sheepguard.app.data.AppThemeMode
@@ -37,19 +40,29 @@ fun SettingsBottomSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val themeMode by vm.themeMode.collectAsState()
     val useOnDeviceGate by vm.useOnDeviceGate.collectAsState()
+    val voiceReadout by vm.voiceReadoutEnabled.collectAsState()
     val flockTarget by vm.flockTarget.collectAsState()
     val localSaved by vm.localUrl.collectAsState()
     val remoteSaved by vm.remoteUrl.collectAsState()
+    val tokenSaved by vm.authToken.collectAsState()
+    val ntfySaved by vm.ntfyUrl.collectAsState()
     val modeSaved by vm.mode.collectAsState()
     val autoRefresh by vm.autoRefreshEnabled.collectAsState()
+    val testConnStatus by vm.connectionTestStatus.collectAsState()
 
     var targetText by remember(flockTarget) { mutableStateOf(if (flockTarget > 0) flockTarget.toString() else "") }
     var showExternalCam by remember { mutableStateOf(false) }
     var localInput by remember(localSaved) { mutableStateOf(localSaved) }
     var remoteInput by remember(remoteSaved) { mutableStateOf(remoteSaved) }
+    var tokenInput by remember(tokenSaved) { mutableStateOf(tokenSaved) }
+    var ntfyInput by remember(ntfySaved) { mutableStateOf(ntfySaved) }
     var selectedMode by remember(modeSaved) { mutableStateOf(modeSaved) }
     var manualSource by remember(status.videoSource) { mutableStateOf(status.videoSource) }
     var roiSlider by remember(status.roiYMin) { mutableFloatStateOf(status.roiYMin.toFloat()) }
+
+    LaunchedEffect(Unit) {
+        vm.loadServerConfigMeta()
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -66,7 +79,7 @@ fun SettingsBottomSheet(
         ) {
             Text("إعدادات التطبيق والذكاء", fontWeight = FontWeight.Bold, fontSize = 18.sp, color = c.textPrimary)
 
-            // 1) Gate Engine Selector (On-Device vs Cloud Render)
+            // 1) Gate Engine Selector + Voice Readout
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -77,6 +90,18 @@ fun SettingsBottomSheet(
                     Text("يعمل بالذكاء الاصطناعي داخل هاتفك (أوفلاين وبدون انتظار Render)", fontSize = 11.sp, color = c.textMuted)
                 }
                 Switch(checked = useOnDeviceGate, onCheckedChange = { vm.setUseOnDeviceGate(it) })
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("قراءة النتيجة صوتياً بالعربية", fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = c.textPrimary)
+                    Text("ينطق عدد الأغنام وتنبيه النقص مباشرة دون الحاجة للنظر للشاشة", fontSize = 11.sp, color = c.textMuted)
+                }
+                Switch(checked = voiceReadout, onCheckedChange = { vm.setVoiceReadoutEnabled(it) })
             }
 
             HorizontalDivider(color = c.border)
@@ -111,8 +136,8 @@ fun SettingsBottomSheet(
 
             HorizontalDivider(color = c.border)
 
-            // 4) Cloud vs Local Connection
-            Text("الاتصال بالسيرفر:", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = c.textPrimary)
+            // 4) Cloud vs Local Connection + API Token + Test Button
+            Text("الاتصال بالسيرفر والأمان:", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = c.textPrimary)
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FilterChip(selected = selectedMode == ConnectionMode.REMOTE, onClick = { selectedMode = ConnectionMode.REMOTE }, label = { Text("عبر الإنترنت (Render)") })
                 FilterChip(selected = selectedMode == ConnectionMode.LOCAL, onClick = { selectedMode = ConnectionMode.LOCAL }, label = { Text("محلي Wi-Fi") })
@@ -127,15 +152,59 @@ fun SettingsBottomSheet(
             OutlinedTextField(
                 value = localInput,
                 onValueChange = { localInput = it },
-                label = { Text("العنوان المحلي (اختياري)") },
+                label = { Text("العنوان المحلي (مثال: http://192.168.1.50:8000)") },
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true
             )
-            Button(
-                onClick = { vm.saveConnection(localInput, remoteInput, selectedMode) },
-                modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 46.dp)
-            ) {
-                Text("حفظ إعدادات السيرفر")
+            OutlinedTextField(
+                value = tokenInput,
+                onValueChange = { tokenInput = it },
+                label = { Text("رمز الأمان API Token (اختياري)") },
+                visualTransformation = PasswordVisualTransformation(),
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true
+            )
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = { vm.testConnectionUrl(if (selectedMode == ConnectionMode.REMOTE) remoteInput else localInput, tokenInput) },
+                    modifier = Modifier.weight(0.95f).defaultMinSize(minHeight = 48.dp)
+                ) {
+                    Icon(Icons.Rounded.NetworkCheck, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("اختبار الاتصال", fontSize = 12.sp)
+                }
+                Button(
+                    onClick = { vm.saveConnection(localInput, remoteInput, selectedMode, tokenInput) },
+                    modifier = Modifier.weight(1.05f).defaultMinSize(minHeight = 48.dp)
+                ) {
+                    Text("حفظ الاتصال", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+            if (!testConnStatus.isNullOrBlank()) {
+                Text(testConnStatus!!, fontSize = 12.sp, color = c.sky, fontWeight = FontWeight.Medium)
+            }
+
+            HorizontalDivider(color = c.border)
+
+            // 5) External Push Alerts (ntfy.sh)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Icon(Icons.Rounded.NotificationsActive, contentDescription = null, tint = c.amber, modifier = Modifier.size(18.dp))
+                Text("إنذار فوري حتى لو أُغلق التطبيق (ntfy.sh):", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = c.textPrimary)
+            }
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(
+                    value = ntfyInput,
+                    onValueChange = { ntfyInput = it },
+                    label = { Text("https://ntfy.sh/اسم-حظيرتك") },
+                    modifier = Modifier.weight(1f),
+                    singleLine = true
+                )
+                Button(
+                    onClick = { vm.saveNtfyTopic(ntfyInput) },
+                    modifier = Modifier.defaultMinSize(minHeight = 52.dp)
+                ) {
+                    Text("تفعيل")
+                }
             }
 
             Row(
@@ -149,7 +218,7 @@ fun SettingsBottomSheet(
 
             HorizontalDivider(color = c.border)
 
-            // 5) Optional Collapsible External RTSP / Advanced Controls (No clutter on Home!)
+            // 6) Optional Collapsible External RTSP / SAHI Horizon ROI
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -160,7 +229,7 @@ fun SettingsBottomSheet(
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Icon(Icons.Rounded.Videocam, contentDescription = null, tint = c.textMuted)
-                    Text("إعدادات متقدمة (ربط كاميرا RTSP خارجية)", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = c.textPrimary)
+                    Text("إعدادات متقدمة (ربط كاميرا RTSP وحد السماء)", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = c.textPrimary)
                 }
                 Icon(
                     imageVector = if (showExternalCam) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
@@ -188,12 +257,12 @@ fun SettingsBottomSheet(
                         singleLine = true
                     )
                     OutlinedButton(
-                        onClick = { vm.updateServerSource(manualSource, "") },
+                        onClick = { vm.updateServerSource(manualSource, ntfyInput) },
                         modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 44.dp)
                     ) {
                         Text("تطبيق الرابط اليدوي")
                     }
-                    Text("تجاهل أعلى الصورة (السماء): ${(roiSlider * 100).roundToInt()}%", fontSize = 12.sp, color = c.textMuted)
+                    Text("تجاهل أعلى الصورة (السماء في صور SAHI): ${(roiSlider * 100).roundToInt()}%", fontSize = 12.sp, color = c.textMuted)
                     Slider(
                         value = roiSlider,
                         onValueChange = { roiSlider = it },

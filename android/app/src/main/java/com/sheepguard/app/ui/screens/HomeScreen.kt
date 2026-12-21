@@ -1,5 +1,7 @@
 package com.sheepguard.app.ui.screens
 
+import android.Manifest
+import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -15,6 +17,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.NavigateNext
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
@@ -35,6 +38,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import com.sheepguard.app.data.CameraInfo
 import com.sheepguard.app.data.ServerStatus
@@ -42,6 +46,8 @@ import com.sheepguard.app.ui.MainViewModel
 import com.sheepguard.app.ui.components.*
 import com.sheepguard.app.ui.dialogs.GateLineEditorDialog
 import com.sheepguard.app.ui.dialogs.GateReplayDialog
+import com.sheepguard.app.ui.dialogs.LiveCameraGateDialog
+import com.sheepguard.app.ui.dialogs.PhotoPreviewDialog
 import com.sheepguard.app.ui.theme.LocalBarnColors
 import com.sheepguard.app.ui.theme.LocalReducedMotion
 import com.sheepguard.app.ui.theme.tabular
@@ -66,24 +72,35 @@ fun HomeScreen(
     val gateRecSec by vm.gateRecordingSeconds.collectAsState()
     val gateJob by vm.activeGateJob.collectAsState()
     val pendingGateVid by vm.pendingGateVideo.collectAsState()
+    val photoPreview by vm.photoPreview.collectAsState()
     val replayJob by vm.replayJob.collectAsState()
     val flockTarget by vm.flockTarget.collectAsState()
+    val sessionTag by vm.sessionTag.collectAsState()
     val flockHistory by vm.flockHistory.collectAsState()
     val useOnDeviceGate by vm.useOnDeviceGate.collectAsState()
+    val displayCount by vm.displayFlockCount.collectAsState()
+    val displaySource by vm.displayCountSource.collectAsState()
+    val displayTimeMs by vm.displayCountTimeMs.collectAsState()
 
     val isRecording = gateRecActive || status.recordingActive
     val isGateJobRunning = gateJob?.status == "running"
 
     val animatedCount by animateIntAsState(
-        targetValue = status.liveSheep,
+        targetValue = displayCount,
         animationSpec = tween(if (reducedMotion) 0 else 320),
         label = "homeSheepCount"
     )
 
     val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) {
-            val countCam = status.cameras.firstOrNull { it.role != "thief" && it.role != "off" }?.id ?: "cam_1"
-            vm.countImageFromPhoneUri(uri, useSahi = true, camId = countCam)
+            vm.countImageFromPhoneUri(uri, useSahi = true)
+        }
+    }
+    var pendingPhotoUri by remember { mutableStateOf<android.net.Uri?>(null) }
+    val takePhotoLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
+        val uri = pendingPhotoUri
+        if (ok && uri != null) {
+            vm.countImageFromPhoneUri(uri, useSahi = true)
         }
     }
     val videoPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
@@ -99,15 +116,24 @@ fun HomeScreen(
         }
     }
 
+    var showLiveCameraGate by remember { mutableStateOf(false) }
+    val camPermForLiveGate = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) showLiveCameraGate = true
+    }
+
     var showCountSheet by remember { mutableStateOf(false) }
     var showTargetDialog by remember { mutableStateOf(false) }
+    var showClearConfirm by remember { mutableStateOf(false) }
     var sheetCam by remember { mutableStateOf<CameraInfo?>(null) }
 
-    // Only show external cameras on Home when an actual working source is connected
     val healthyCameras = status.cameras.filter {
-        it.videoSource.isNotBlank() && it.status != "source_error" && it.status != "no_source"
+        it.videoSource.isNotBlank() && it.status != "source_error" && it.status != "no_source" && it.status != "unconfigured"
     }
     val hasCountingSource = healthyCameras.any { it.role != "thief" && it.role != "off" }
+
+    val hasDeficit = displayCount > 0 && flockTarget > 0 && displayCount < flockTarget
 
     Column(
         modifier = Modifier
@@ -138,7 +164,7 @@ fun HomeScreen(
                     Button(
                         onClick = { vm.playQuickSirenBeep() },
                         colors = ButtonDefaults.buttonColors(containerColor = c.danger, contentColor = Color.White),
-                        modifier = Modifier.weight(1f).defaultMinSize(minHeight = 46.dp)
+                        modifier = Modifier.weight(1f).defaultMinSize(minHeight = 48.dp)
                     ) {
                         Icon(Icons.AutoMirrored.Rounded.VolumeUp, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
@@ -146,7 +172,7 @@ fun HomeScreen(
                     }
                     OutlinedButton(
                         onClick = onGoToGuard,
-                        modifier = Modifier.weight(1f).defaultMinSize(minHeight = 46.dp),
+                        modifier = Modifier.weight(1f).defaultMinSize(minHeight = 48.dp),
                         border = BorderStroke(1.dp, c.danger)
                     ) {
                         Text("رؤية اللقطة", color = c.dangerInk, fontWeight = FontWeight.Bold, fontSize = 13.sp)
@@ -155,7 +181,42 @@ fun HomeScreen(
             }
         }
 
-        // 2) Bento Hero Card: Flock Count + Target Comparison + On-Device Speed Badge
+        // 2) Prominent Missing Sheep Deficit Banner when counted < target
+        AnimatedVisibility(visible = hasDeficit) {
+            val missing = (flockTarget - displayCount).coerceAtLeast(1)
+            BarnCard(
+                containerColor = c.dangerTint,
+                borderColor = c.danger.copy(alpha = 0.7f),
+                contentPadding = PaddingValues(14.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(Icons.Rounded.ReportProblem, contentDescription = null, tint = c.danger, modifier = Modifier.size(24.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "تنبيه: ناقص $missing رؤوس عن القطيع!",
+                            color = c.dangerInk,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 14.sp
+                        )
+                        Text(
+                            "تم عدّ $displayCount من أصل $flockTarget رأساً",
+                            color = c.textMuted,
+                            fontSize = 12.sp,
+                            style = LocalTextStyle.current.tabular()
+                        )
+                    }
+                    TextButton(onClick = { showCountSheet = true }) {
+                        Text("إعادة العدّ", fontSize = 12.sp, color = c.dangerInk, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+
+        // 3) Bento Hero Card: Persisted Flock Count + +/- Manual Adjust + Morning/Evening Session Tags
         BarnCard(containerColor = c.cardAccent, borderColor = c.border) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -164,54 +225,120 @@ fun HomeScreen(
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.weight(1f)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("عدد الغنم الآن", fontSize = 13.sp, color = c.textMuted, fontWeight = FontWeight.Medium)
+                        Text("آخر إجمالي للقطيع", fontSize = 13.sp, color = c.textMuted, fontWeight = FontWeight.Medium)
                         StatusBadgeChip(
-                            text = if (useOnDeviceGate) "ذكاء بالهاتف" else "سحابي",
+                            text = displaySource,
                             tint = c.card,
                             ink = c.primary
                         )
                     }
-                    Text(
-                        "$animatedCount خروف",
-                        fontSize = 36.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        color = c.sky,
-                        style = LocalTextStyle.current.tabular(),
-                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            "$animatedCount خروف",
+                            fontSize = 36.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = if (hasDeficit) c.danger else c.sky,
+                            style = LocalTextStyle.current.tabular(),
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
+                        )
+                        // Quick manual -1 / +1 adjustment for occluded headcounts
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            FilledTonalIconButton(
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    vm.adjustFlockCount(-1)
+                                },
+                                modifier = Modifier.size(36.dp)
+                            ) {
+                                Icon(Icons.Rounded.Remove, contentDescription = "نقص 1", modifier = Modifier.size(18.dp))
+                            }
+                            FilledTonalIconButton(
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    vm.adjustFlockCount(1)
+                                },
+                                modifier = Modifier.size(36.dp)
+                            ) {
+                                Icon(Icons.Rounded.Add, contentDescription = "زيادة 1", modifier = Modifier.size(18.dp))
+                            }
+                        }
+                    }
+                    if (displayTimeMs > 0L) {
+                        Text(
+                            "آخر تحديث: ${formatRelativeArabicTime(displayTimeMs)}",
+                            fontSize = 11.sp,
+                            color = c.textMuted,
+                            style = LocalTextStyle.current.tabular()
+                        )
+                    }
                 }
 
                 if (flockTarget > 0) {
-                    val diff = status.liveSheep - flockTarget
-                    StatusBadgeChip(
-                        text = when {
-                            status.liveSheep == 0 -> "الهدف: $flockTarget"
-                            diff == 0 -> "مكتمل ($flockTarget ✓)"
-                            diff > 0 -> "+$diff عن الهدف"
-                            else -> "ناقص ${-diff} رأس!"
-                        },
-                        tint = when {
-                            status.liveSheep > 0 && diff < 0 -> c.dangerTint
-                            status.liveSheep > 0 && diff >= 0 -> c.successTint
+                    val diff = displayCount - flockTarget
+                    Surface(
+                        color = when {
+                            displayCount > 0 && diff < 0 -> c.dangerTint
+                            displayCount > 0 && diff >= 0 -> c.successTint
                             else -> c.card
                         },
-                        ink = when {
-                            status.liveSheep > 0 && diff < 0 -> c.dangerInk
-                            status.liveSheep > 0 && diff >= 0 -> c.successInk
-                            else -> c.textPrimary
-                        },
-                        modifier = Modifier.clickable { showTargetDialog = true }
-                    )
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = 48.dp)
+                            .clickable { showTargetDialog = true }
+                    ) {
+                        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
+                            Text(
+                                text = when {
+                                    displayCount == 0 -> "الهدف: $flockTarget"
+                                    diff == 0 -> "مكتمل ($flockTarget ✓)"
+                                    diff > 0 -> "+$diff عن الهدف"
+                                    else -> "ناقص ${-diff} رأس!"
+                                },
+                                color = when {
+                                    displayCount > 0 && diff < 0 -> c.dangerInk
+                                    displayCount > 0 && diff >= 0 -> c.successInk
+                                    else -> c.textPrimary
+                                },
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                style = LocalTextStyle.current.tabular()
+                            )
+                        }
+                    }
                 } else {
                     OutlinedButton(
                         onClick = { showTargetDialog = true },
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                        modifier = Modifier.defaultMinSize(minHeight = 36.dp)
+                        modifier = Modifier.defaultMinSize(minHeight = 48.dp)
                     ) {
                         Icon(Icons.Rounded.Flag, contentDescription = null, modifier = Modifier.size(14.dp), tint = c.amber)
                         Spacer(Modifier.width(4.dp))
                         Text("ضبط العدد الكلي", fontSize = 11.sp, color = c.textPrimary)
                     }
+                }
+            }
+
+            // Morning Exit vs Evening Return Session Chips
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("فترة العدّ:", fontSize = 11.sp, color = c.textMuted)
+                listOf("صباح" to "خروج الصباح", "مساء" to "دخول المساء", "حر" to "فحص سريع").forEach { (key, lbl) ->
+                    val sel = sessionTag == key
+                    FilterChip(
+                        selected = sel,
+                        onClick = { vm.setSessionTag(key) },
+                        label = { Text(lbl, fontSize = 11.sp, maxLines = 1, fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = c.primary.copy(alpha = 0.22f),
+                            selectedLabelColor = c.primary
+                        )
+                    )
                 }
             }
 
@@ -221,7 +348,8 @@ fun HomeScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
                             text = if (job.framesTotal > 0) "إطار ${job.framesDone}/${job.framesTotal} (${job.progress}%)" else "جاري التحليل...",
@@ -230,8 +358,17 @@ fun HomeScreen(
                             color = c.textPrimary,
                             style = LocalTextStyle.current.tabular()
                         )
-                        if (etaText != null) {
-                            Text(etaText, fontSize = 12.sp, color = c.amber, fontWeight = FontWeight.Bold)
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (etaText != null) {
+                                Text(etaText, fontSize = 11.sp, color = c.amber, fontWeight = FontWeight.Bold)
+                            }
+                            TextButton(
+                                onClick = { vm.cancelActiveGateJob() },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                modifier = Modifier.defaultMinSize(minHeight = 36.dp)
+                            ) {
+                                Text("إلغاء", fontSize = 12.sp, color = c.dangerInk, fontWeight = FontWeight.Bold)
+                            }
                         }
                     }
                     LinearProgressIndicator(
@@ -258,10 +395,10 @@ fun HomeScreen(
                 Text(
                     when {
                         isRecording -> "التسجيل جارٍ من كاميرا الباب... اضغط انتهاء فور اكتمال دخول القطيع."
-                        useOnDeviceGate -> "يحسب فيديو دخول الغنم على معالج هاتفك مباشرة خلال ثوانٍ وبأقصى دقة وبدون إنترنت."
+                        useOnDeviceGate -> "يعالج العدّ المباشر أو الفيديو داخل هاتفك بأوفلاين، مع خيار SAHI للقطيع الكثيف."
                         else -> "يعالج الفيديو عبر سيرفر Render السحابي — يمكنك التحويل لمعالج الهاتف من الإعدادات."
                     },
-                    fontSize = 13.sp,
+                    fontSize = 12.sp,
                     color = if (isRecording) c.dangerInk else c.textMuted
                 )
             }
@@ -273,10 +410,10 @@ fun HomeScreen(
                 text = when {
                     isRecording -> "انتهاء وحساب كم دخل ($recTimerLabel)"
                     isGateJobRunning -> "جاري حساب الدخول (${gateJob?.progress ?: 0}%)..."
-                    counting -> "جاري عدّ الصورة..."
+                    counting -> "جاري فحص الصورة..."
                     else -> "عدّ الغنم الآن"
                 },
-                icon = if (isRecording) Icons.Rounded.StopCircle else Icons.Rounded.AddCircleOutline,
+                icon = if (isRecording) Icons.Rounded.StopCircle else Icons.Rounded.QrCodeScanner,
                 enabled = !counting && !isGateJobRunning,
                 containerColor = if (isRecording) c.danger else c.primary,
                 contentColor = if (isRecording) Color.White else c.onPrimary,
@@ -291,7 +428,7 @@ fun HomeScreen(
             )
         }
 
-        // 3) Asymmetric 2-Column Bento Row: Night Guard + Last Replay / Settings
+        // 4) Asymmetric 2-Column Bento Row: Night Guard + Live Camera Counting / Replay Proof
         Row(
             modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Max),
             horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -332,7 +469,7 @@ fun HomeScreen(
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                         vm.toggleArmed()
                     },
-                    modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 44.dp),
+                    modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 46.dp),
                     shape = RoundedCornerShape(12.dp),
                     border = BorderStroke(1.dp, if (status.armed) c.danger.copy(alpha = 0.55f) else c.primary)
                 ) {
@@ -345,7 +482,7 @@ fun HomeScreen(
                 }
             }
 
-            // Bento Card B: Replay Proof OR Guard Watchdog Shortcut
+            // Bento Card B: Live Camera Gate Counter OR Last Gate Video Replay
             val hasReplay = gateJob != null && gateJob?.status == "done" && gateJob?.replayReady == true
             BarnCard(
                 modifier = Modifier.weight(1f).fillMaxHeight(),
@@ -353,13 +490,13 @@ fun HomeScreen(
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Icon(
-                        imageVector = if (hasReplay) Icons.Rounded.PlayCircle else Icons.Rounded.Security,
+                        imageVector = if (hasReplay) Icons.Rounded.PlayCircle else Icons.Rounded.Videocam,
                         contentDescription = null,
                         tint = if (hasReplay) c.primary else c.sky,
                         modifier = Modifier.size(22.dp)
                     )
                     Text(
-                        if (hasReplay) "إعادة العدّ جاهزة" else "حارس الهاتف",
+                        if (hasReplay) "إعادة العدّ جاهزة" else "عدّ مباشر حي",
                         fontWeight = FontWeight.Bold,
                         fontSize = 14.sp,
                         color = c.textPrimary
@@ -367,7 +504,7 @@ fun HomeScreen(
                 }
                 Text(
                     if (hasReplay) "دخل ${gateJob!!.netEntered} خروف • شاهد المربعات والنقاط"
-                    else "استعمل هاتفاً قديماً في الحظيرة لإرسال صور السارق فوراً.",
+                    else "افتح الكاميرا عند البوابة واسمع العدّ الفوري دون انتظار.",
                     fontSize = 11.sp,
                     color = c.textMuted
                 )
@@ -375,14 +512,19 @@ fun HomeScreen(
                 OutlinedButton(
                     onClick = {
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        if (hasReplay) vm.openGateReplay(gateJob!!) else onGoToGuard()
+                        if (hasReplay) {
+                            vm.openGateReplay(gateJob!!)
+                        } else {
+                            val granted = ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+                            if (granted) showLiveCameraGate = true else camPermForLiveGate.launch(Manifest.permission.CAMERA)
+                        }
                     },
-                    modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 44.dp),
+                    modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 46.dp),
                     shape = RoundedCornerShape(12.dp),
                     border = BorderStroke(1.dp, if (hasReplay) c.primary else c.sky)
                 ) {
                     Text(
-                        if (hasReplay) "مشاهدة الفيديو" else "فتح الحراسة",
+                        if (hasReplay) "مشاهدة الفيديو" else "ابدأ الكاميرا",
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
                         color = if (hasReplay) c.primary else c.sky
@@ -391,7 +533,7 @@ fun HomeScreen(
             }
         }
 
-        // 4) Flock Trend Chart & Ledger
+        // 5) Flock Trend Chart & Ledger
         if (flockHistory.isNotEmpty()) {
             BarnCard {
                 FlockTrendChart(entries = flockHistory, targetFlock = flockTarget)
@@ -403,19 +545,23 @@ fun HomeScreen(
                     Text(
                         "آخر فحص: ${flockHistory.first().label} (${flockHistory.first().count} رأس)",
                         fontSize = 12.sp,
-                        color = c.textMuted
+                        color = c.textMuted,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                     TextButton(
-                        onClick = { vm.clearFlockHistory() },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        onClick = { showClearConfirm = true },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.defaultMinSize(minHeight = 44.dp)
                     ) {
-                        Text("مسح السجل", fontSize = 11.sp, color = c.textMuted)
+                        Text("مسح السجل", fontSize = 11.sp, color = c.dangerInk)
                     }
                 }
             }
         }
 
-        // 5) Connected External Cameras (only shown when actually healthy & configured!)
+        // 6) Connected External RTSP Cameras (only when healthy)
         if (healthyCameras.isNotEmpty()) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -453,7 +599,7 @@ fun HomeScreen(
                             if (cam.role != "thief") {
                                 StatusBadgeChip(text = "${cam.liveSheep}", tint = c.sky.copy(alpha = 0.14f), ink = c.sky)
                             }
-                            FilledTonalIconButton(onClick = { sheetCam = cam }, modifier = Modifier.size(46.dp)) {
+                            FilledTonalIconButton(onClick = { sheetCam = cam }, modifier = Modifier.size(48.dp)) {
                                 Icon(Icons.Rounded.Tune, contentDescription = "تحكم في ${cam.name}")
                             }
                         }
@@ -476,23 +622,30 @@ fun HomeScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp)
                     .padding(bottom = 32.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text("اختر طريقة عدّ الأغنام", fontWeight = FontWeight.Bold, fontSize = 18.sp, color = c.textPrimary)
-                Text(
-                    if (useOnDeviceGate) "فيديو الدخول يعالج مباشرة على معالج هاتفك بسرعة وأوفلاين"
-                    else "فيديو الدخول يعالج عبر سيرفر Render السحابي",
-                    fontSize = 12.sp,
-                    color = c.textMuted
+
+                SheetActionItem(
+                    icon = Icons.Rounded.Sensors,
+                    iconTint = c.primary,
+                    title = "العدّ المباشر بالكاميرا الآن (فوري بالصوت)",
+                    subtitle = "وجّه هاتفك للبوابة — يحسب المارّين مباشرة مع صوت فوري بدون تسجيل وانتظار",
+                    onClick = {
+                        showCountSheet = false
+                        val granted = ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+                        if (granted) showLiveCameraGate = true else camPermForLiveGate.launch(Manifest.permission.CAMERA)
+                    }
                 )
 
                 SheetActionItem(
                     icon = Icons.Rounded.VideoLibrary,
-                    iconTint = c.primary,
-                    title = "حساب فيديو دخول MP4",
-                    subtitle = "اسحب خط الباب واضبط الاتجاه — يحسب الداخلين بالذكاء الاصطناعي مجاناً",
+                    iconTint = c.sky,
+                    title = "حساب فيديو دخول مسجّل (MP4)",
+                    subtitle = "اختر فيديو البوابة وارسم الخط الأصفر مع عرض النتيجة بالمربعات",
                     onClick = {
                         showCountSheet = false
                         videoPicker.launch("video/*")
@@ -502,9 +655,9 @@ fun HomeScreen(
                 SheetActionItem(
                     icon = Icons.Rounded.Videocam,
                     iconTint = c.sky,
-                    title = if (hasCountingSource) "تسجيل دخول الغنم من كاميرا الباب" else "تصوير فيديو دخول بكاميرا الهاتف",
+                    title = if (hasCountingSource) "تسجيل دخول الغنم من كاميرا الباب" else "تصوير فيديو دخول ثم تحليله",
                     subtitle = if (hasCountingSource) "يبدأ التسجيل من الكاميرا المربوطة ويحسب الداخلين عند الضغط انتهاء"
-                    else "صوّر دخول القطيع بهاتفك ثم ارسم الخط واحسب العدد فوراً",
+                    else "صوّر مرور القطيع ثم ارسم الخط بدقة لكل إطار",
                     onClick = {
                         showCountSheet = false
                         if (hasCountingSource) {
@@ -521,23 +674,58 @@ fun HomeScreen(
                 SheetActionItem(
                     icon = Icons.Rounded.PhotoCamera,
                     iconTint = c.amber,
-                    title = if (hasCountingSource) "عدّ لقطة القطيع من الكاميرا (SAHI)" else "عدّ القطيع الكبير من صورة (SAHI)",
-                    subtitle = "لقطيع متوقف داخل الزريبة (+100 رأس) عبر Modal GPU عند الطلب",
+                    title = if (hasCountingSource) "لقطة القطيع من الكاميرا (SAHI)" else "التقاط صورة للقطيع بالزريبة",
+                    subtitle = "عدّ سريع على الهاتف + خيار الدقة العالية عبر السحابة (+100 رأس)",
                     onClick = {
                         showCountSheet = false
                         if (hasCountingSource) {
                             vm.triggerOnDemandCount(null, true)
                         } else {
-                            photoPicker.launch("image/*")
+                            val imgFile = File(ctx.cacheDir, "photo_${System.currentTimeMillis()}.jpg")
+                            val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", imgFile)
+                            pendingPhotoUri = uri
+                            takePhotoLauncher.launch(uri)
                         }
+                    }
+                )
+
+                SheetActionItem(
+                    icon = Icons.Rounded.Collections,
+                    iconTint = c.amber,
+                    title = "اختيار صورة للقطيع من المعرض",
+                    subtitle = "يعرض النقاط فوراً على الهاتف مع إمكانية رفعها لـ Modal SAHI",
+                    onClick = {
+                        showCountSheet = false
+                        photoPicker.launch("image/*")
                     }
                 )
             }
         }
     }
 
+    if (showClearConfirm) {
+        AlertDialog(
+            onDismissRequest = { showClearConfirm = false },
+            containerColor = c.card,
+            title = { Text("مسح سجل العدّ؟", color = c.textPrimary, fontWeight = FontWeight.Bold) },
+            text = { Text("سيتم حذف سجل المقارنة والرسم البياني لآخر 20 عملية عدّ.", color = c.textMuted, fontSize = 13.sp) },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        vm.clearFlockHistory()
+                        showClearConfirm = false
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = c.danger, contentColor = Color.White)
+                ) { Text("مسح نهائي") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearConfirm = false }) { Text("تراجع") }
+            }
+        )
+    }
+
     if (showTargetDialog) {
-        var targetInput by remember(flockTarget) { mutableStateOf(if (flockTarget > 0) flockTarget.toString() else "31") }
+        var targetInput by remember(flockTarget) { mutableStateOf(if (flockTarget > 0) flockTarget.toString() else "") }
         AlertDialog(
             onDismissRequest = { showTargetDialog = false },
             containerColor = c.card,
@@ -545,7 +733,7 @@ fun HomeScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        "عند ضبط العدد الإجمالي، سينبّهك التطبيق تلقائياً إذا نقص عدد الداخلين عن هذا الرقم.",
+                        "عند ضبط العدد الإجمالي، سينبّهك التطبيق بالصوت واللون الأحمر إذا نقص عدد الداخلين عن هذا الرقم.",
                         fontSize = 13.sp,
                         color = c.textMuted
                     )
@@ -571,6 +759,7 @@ fun HomeScreen(
         )
     }
 
+    // Complete Camera Control Sheet (Armed, Live, Role, Reset, Delete)
     sheetCam?.let { currentCam ->
         val latest = status.cameras.find { it.id == currentCam.id } ?: currentCam
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -605,8 +794,46 @@ fun HomeScreen(
                         Text("فتح البث والحدود", fontSize = 12.sp)
                     }
                 }
+                Text("دور الكاميرا:", fontSize = 12.sp, color = c.textMuted)
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf("both" to "عدّ وحراسة", "thief" to "حراسة فقط", "count" to "عدّ فقط").forEach { (rId, rLbl) ->
+                        FilterChip(
+                            selected = latest.role == rId,
+                            onClick = { vm.setCameraRole(latest.id, rId) },
+                            label = { Text(rLbl, fontSize = 11.sp) }
+                        )
+                    }
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedButton(
+                        onClick = { vm.resetCameraCounts(latest.id) },
+                        modifier = Modifier.weight(1f).defaultMinSize(minHeight = 46.dp)
+                    ) {
+                        Text("تصفير العدّاد", fontSize = 12.sp)
+                    }
+                    if (status.cameras.size > 1) {
+                        OutlinedButton(
+                            onClick = {
+                                vm.deleteCamera(latest.id)
+                                sheetCam = null
+                            },
+                            modifier = Modifier.weight(1f).defaultMinSize(minHeight = 46.dp),
+                            border = BorderStroke(1.dp, c.danger.copy(alpha = 0.65f))
+                        ) {
+                            Text("حذف الكاميرا", fontSize = 12.sp, color = c.dangerInk)
+                        }
+                    }
+                }
             }
         }
+    }
+
+    if (showLiveCameraGate) {
+        LiveCameraGateDialog(vm = vm, onDismiss = { showLiveCameraGate = false })
+    }
+
+    photoPreview?.let { pp ->
+        PhotoPreviewDialog(preview = pp, vm = vm)
     }
 
     pendingGateVid?.let { pending ->
@@ -652,7 +879,7 @@ private fun SheetActionItem(
                 Text(title, fontWeight = FontWeight.Bold, fontSize = 14.sp, color = c.textPrimary)
                 Text(subtitle, fontSize = 11.sp, color = c.textMuted)
             }
-            Icon(Icons.Rounded.ChevronLeft, contentDescription = null, tint = c.textMuted)
+            Icon(Icons.AutoMirrored.Rounded.NavigateNext, contentDescription = null, tint = c.textMuted)
         }
     }
 }

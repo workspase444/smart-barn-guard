@@ -190,6 +190,10 @@ class SceneTracker:
         self._tracks.clear()
         self._sheep_count_history.clear()
 
+    @property
+    def has_active_tracks(self) -> bool:
+        return len(self._tracks) > 0
+
     def update(self, detections: List[Detection], cfg: AppConfig) -> AnalysisResult:
         now = time.time()
         matched_det = set()
@@ -215,7 +219,7 @@ class SceneTracker:
                     iou_val = _iou(trk.bbox, det.bbox)
                     raw_dist = math.hypot(det.cx_norm - trk.cx_norm, det.cy_norm - trk.cy_norm)
                     pred_dist = math.hypot(det.cx_norm - pred_cx, det.cy_norm - pred_cy)
-                    dist = min(raw_dist, pred_dist)
+                    dist = pred_dist if trk.missed_frames > 0 else min(raw_dist, pred_dist)
                     if iou_val >= min_iou or (dist <= max_dist and 0.35 <= area_ratio <= 2.85):
                         score = iou_val + max(0.0, max_dist - dist)
                         pairs.append((score, tid, di))
@@ -232,8 +236,8 @@ class SceneTracker:
                 trk.prev_cy_norm = trk.cy_norm
                 trk.prev_gate_y_norm = trk.gate_y_norm
                 step_frames = max(1, trk.missed_frames + 1)
-                inst_vx = (det.cx_norm - trk.cx_norm) / step_frames
-                inst_vy = (det.cy_norm - trk.cy_norm) / step_frames
+                inst_vx = max(-0.20, min(0.20, (det.cx_norm - trk.cx_norm) / step_frames))
+                inst_vy = max(-0.20, min(0.20, (det.cy_norm - trk.cy_norm) / step_frames))
                 trk.vx_norm = 0.65 * inst_vx + 0.35 * trk.vx_norm
                 trk.vy_norm = 0.65 * inst_vy + 0.35 * trk.vy_norm
                 trk.bbox = det.bbox
@@ -246,8 +250,8 @@ class SceneTracker:
                 trk.last_seen = now
                 trk.missed_frames = 0
 
-        # ByteTrack-style Two-Stage Association:
-        # Stage 1 matches strong confident detections; Stage 2 recovers occluded tracks via weaker boxes.
+        # True ByteTrack Two-Stage Association:
+        # Stage 1 matches strong confident detections; Stage 2 recovers occluded tracks via weaker boxes ONLY.
         high_det = [i for i, d in enumerate(detections) if d.confidence >= 0.30]
         low_det = [i for i, d in enumerate(detections) if d.confidence < 0.30]
         _associate_stage(high_det, min_iou=0.14, max_dist=0.22)
@@ -264,10 +268,11 @@ class SceneTracker:
         for tid in to_delete:
             del self._tracks[tid]
 
-        # Create new tracks for unmatched detections
-        for di, det in enumerate(detections):
+        # Only high-confidence unmatched detections may spawn new tracks (never ghost low-conf tracks)
+        for di in high_det:
             if di in matched_det:
                 continue
+            det = detections[di]
             tid = self._next_id
             self._next_id += 1
             self._tracks[tid] = TrackedObject(
