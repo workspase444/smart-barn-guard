@@ -361,6 +361,23 @@ class ServerClient {
         }
     }
 
+    fun pushEdgeIntruderAlert(
+        baseUrl: String,
+        jpegBytes: ByteArray,
+        cameraName: String = "هاتف الحراسة",
+        intruderCount: Int = 1
+    ): Boolean {
+        val url = "${normalizeBaseUrl(baseUrl)}/api/edge/intruder-alert"
+        val body = MultipartBody.Builder()
+            .setType(MultipartBody.FORM)
+            .addFormDataPart("file", "edge_${System.currentTimeMillis()}.jpg", jpegBytes.toRequestBody("image/jpeg".toMediaType()))
+            .addFormDataPart("camera_name", cameraName)
+            .addFormDataPart("intruder_count", intruderCount.toString())
+            .build()
+        val req = Request.Builder().url(url).post(body).build()
+        apiClient.newCall(req).execute().use { return it.isSuccessful }
+    }
+
     fun resetCameraCounts(baseUrl: String, camId: String): Boolean {
         val url = "${normalizeBaseUrl(baseUrl)}/api/cameras/$camId/reset-counts"
         val req = Request.Builder()

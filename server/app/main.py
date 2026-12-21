@@ -4,13 +4,15 @@ import asyncio
 import base64
 import os
 import shutil
+import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-import httpx
 import cv2
+import httpx
+import numpy as np
 from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
@@ -571,6 +573,47 @@ def upload_test_video(file: UploadFile = File(...), camera_id: Optional[str] = N
 @app.get("/api/events")
 def list_events(limit: int = 50, event_type: Optional[str] = None, camera_id: Optional[str] = None):
     return {"events": db.get_events(limit=limit, event_type=event_type, camera_id=camera_id)}
+
+
+@app.post("/api/edge/intruder-alert")
+def push_edge_intruder_alert(
+    file: UploadFile = File(...),
+    camera_name: str = Form("هاتف الحراسة"),
+    intruder_count: int = Form(1),
+):
+    raw = file.file.read()
+    arr = np.frombuffer(raw, dtype=np.uint8)
+    frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if frame is None:
+        raise HTTPException(status_code=400, detail="صورة غير صالحة")
+    snap_name = manager.notifier.save_snapshot(frame, prefix="edge_thief")
+    msg = f"تحذير [{camera_name}]! تم رصد شخص داخل الحظيرة (العدد: {intruder_count})"
+    event_id = db.add_event(
+        "thief_alert",
+        msg,
+        snapshot_filename=snap_name,
+        metadata={"intruder_count": intruder_count, "source": "edge_phone"},
+        camera_id="edge_phone",
+    )
+    manager.notifier.broadcast_from_thread(
+        {
+            "type": "thief_alert",
+            "data": {
+                "id": event_id,
+                "camera_id": "edge_phone",
+                "camera_name": camera_name,
+                "message": msg,
+                "snapshot_filename": snap_name,
+                "timestamp": time.time(),
+            },
+        }
+    )
+    threading.Thread(
+        target=manager.notifier.send_external_alert,
+        args=(manager.cfg, f"إنذار سرقة - {camera_name}", msg, snap_name),
+        daemon=True,
+    ).start()
+    return {"ok": True, "event_id": event_id, "snapshot_filename": snap_name, "message": msg}
 
 
 @app.get("/api/snapshots/{filename}")

@@ -54,8 +54,8 @@ fun HomeScreen(
     status: ServerStatus,
     counting: Boolean,
     onGoToLive: (String?) -> Unit,
-    onGoToAlerts: () -> Unit,
-    onGoToCameras: () -> Unit
+    onGoToGuard: () -> Unit,
+    onOpenSettings: () -> Unit
 ) {
     val c = LocalBarnColors.current
     val reducedMotion = LocalReducedMotion.current
@@ -69,6 +69,7 @@ fun HomeScreen(
     val replayJob by vm.replayJob.collectAsState()
     val flockTarget by vm.flockTarget.collectAsState()
     val flockHistory by vm.flockHistory.collectAsState()
+    val useOnDeviceGate by vm.useOnDeviceGate.collectAsState()
 
     val isRecording = gateRecActive || status.recordingActive
     val isGateJobRunning = gateJob?.status == "running"
@@ -102,9 +103,11 @@ fun HomeScreen(
     var showTargetDialog by remember { mutableStateOf(false) }
     var sheetCam by remember { mutableStateOf<CameraInfo?>(null) }
 
-    val hasCountingSource = status.cameras.any {
-        it.role != "thief" && it.role != "off" && it.videoSource.isNotBlank()
-    } || status.videoSource.isNotBlank()
+    // Only show external cameras on Home when an actual working source is connected
+    val healthyCameras = status.cameras.filter {
+        it.videoSource.isNotBlank() && it.status != "source_error" && it.status != "no_source"
+    }
+    val hasCountingSource = healthyCameras.any { it.role != "thief" && it.role != "off" }
 
     Column(
         modifier = Modifier
@@ -142,7 +145,7 @@ fun HomeScreen(
                         Text("صفارة تنبيه", fontWeight = FontWeight.Bold, fontSize = 13.sp)
                     }
                     OutlinedButton(
-                        onClick = onGoToAlerts,
+                        onClick = onGoToGuard,
                         modifier = Modifier.weight(1f).defaultMinSize(minHeight = 46.dp),
                         border = BorderStroke(1.dp, c.danger)
                     ) {
@@ -152,7 +155,7 @@ fun HomeScreen(
             }
         }
 
-        // 2) Bento Hero Card: Flock Count + Target Comparison + Single Primary CTA
+        // 2) Bento Hero Card: Flock Count + Target Comparison + On-Device Speed Badge
         BarnCard(containerColor = c.cardAccent, borderColor = c.border) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -160,56 +163,54 @@ fun HomeScreen(
                 verticalAlignment = Alignment.Top
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.weight(1f)) {
-                    Text("عدد الغنم الآن", fontSize = 13.sp, color = c.textMuted, fontWeight = FontWeight.Medium)
-                    Row(
-                        verticalAlignment = Alignment.Bottom,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text(
-                            "$animatedCount خروف",
-                            fontSize = 36.sp,
-                            fontWeight = FontWeight.ExtraBold,
-                            color = c.sky,
-                            style = LocalTextStyle.current.tabular(),
-                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("عدد الغنم الآن", fontSize = 13.sp, color = c.textMuted, fontWeight = FontWeight.Medium)
+                        StatusBadgeChip(
+                            text = if (useOnDeviceGate) "ذكاء بالهاتف" else "سحابي",
+                            tint = c.card,
+                            ink = c.primary
                         )
                     }
+                    Text(
+                        "$animatedCount خروف",
+                        fontSize = 36.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = c.sky,
+                        style = LocalTextStyle.current.tabular(),
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
+                    )
                 }
-                Column(
-                    horizontalAlignment = Alignment.End,
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    if (flockTarget > 0) {
-                        val diff = status.liveSheep - flockTarget
-                        StatusBadgeChip(
-                            text = when {
-                                status.liveSheep == 0 -> "الهدف: $flockTarget"
-                                diff == 0 -> "مكتمل ($flockTarget ✓)"
-                                diff > 0 -> "+$diff عن الهدف"
-                                else -> "ناقص ${-diff} رأس!"
-                            },
-                            tint = when {
-                                status.liveSheep > 0 && diff < 0 -> c.dangerTint
-                                status.liveSheep > 0 && diff >= 0 -> c.successTint
-                                else -> c.card
-                            },
-                            ink = when {
-                                status.liveSheep > 0 && diff < 0 -> c.dangerInk
-                                status.liveSheep > 0 && diff >= 0 -> c.successInk
-                                else -> c.textPrimary
-                            },
-                            modifier = Modifier.clickable { showTargetDialog = true }
-                        )
-                    } else {
-                        OutlinedButton(
-                            onClick = { showTargetDialog = true },
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                            modifier = Modifier.defaultMinSize(minHeight = 36.dp)
-                        ) {
-                            Icon(Icons.Rounded.Flag, contentDescription = null, modifier = Modifier.size(14.dp), tint = c.amber)
-                            Spacer(Modifier.width(4.dp))
-                            Text("ضبط العدد الكلي", fontSize = 11.sp, color = c.textPrimary)
-                        }
+
+                if (flockTarget > 0) {
+                    val diff = status.liveSheep - flockTarget
+                    StatusBadgeChip(
+                        text = when {
+                            status.liveSheep == 0 -> "الهدف: $flockTarget"
+                            diff == 0 -> "مكتمل ($flockTarget ✓)"
+                            diff > 0 -> "+$diff عن الهدف"
+                            else -> "ناقص ${-diff} رأس!"
+                        },
+                        tint = when {
+                            status.liveSheep > 0 && diff < 0 -> c.dangerTint
+                            status.liveSheep > 0 && diff >= 0 -> c.successTint
+                            else -> c.card
+                        },
+                        ink = when {
+                            status.liveSheep > 0 && diff < 0 -> c.dangerInk
+                            status.liveSheep > 0 && diff >= 0 -> c.successInk
+                            else -> c.textPrimary
+                        },
+                        modifier = Modifier.clickable { showTargetDialog = true }
+                    )
+                } else {
+                    OutlinedButton(
+                        onClick = { showTargetDialog = true },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.defaultMinSize(minHeight = 36.dp)
+                    ) {
+                        Icon(Icons.Rounded.Flag, contentDescription = null, modifier = Modifier.size(14.dp), tint = c.amber)
+                        Spacer(Modifier.width(4.dp))
+                        Text("ضبط العدد الكلي", fontSize = 11.sp, color = c.textPrimary)
                     }
                 }
             }
@@ -242,11 +243,7 @@ fun HomeScreen(
                         color = c.primary,
                         trackColor = c.card
                     )
-                    Text(
-                        job.message,
-                        fontSize = 12.sp,
-                        color = c.successInk
-                    )
+                    Text(job.message, fontSize = 12.sp, color = c.successInk)
                 }
             } else if (counting) {
                 LinearProgressIndicator(
@@ -261,8 +258,8 @@ fun HomeScreen(
                 Text(
                     when {
                         isRecording -> "التسجيل جارٍ من كاميرا الباب... اضغط انتهاء فور اكتمال دخول القطيع."
-                        hasCountingSource -> "تحكم ذكي في عدّ القطيع عند البوابة أو بالصورة دون هدر رصيد Modal."
-                        else -> "احسب قطيعك برفع فيديو MP4 أو تصوير الدخول بكاميرا الهاتف مباشرة."
+                        useOnDeviceGate -> "يحسب فيديو دخول الغنم على معالج هاتفك مباشرة خلال ثوانٍ وبأقصى دقة وبدون إنترنت."
+                        else -> "يعالج الفيديو عبر سيرفر Render السحابي — يمكنك التحويل لمعالج الهاتف من الإعدادات."
                     },
                     fontSize = 13.sp,
                     color = if (isRecording) c.dangerInk else c.textMuted
@@ -279,10 +276,7 @@ fun HomeScreen(
                     counting -> "جاري عدّ الصورة..."
                     else -> "عدّ الغنم الآن"
                 },
-                icon = when {
-                    isRecording -> Icons.Rounded.StopCircle
-                    else -> Icons.Rounded.AddCircleOutline
-                },
+                icon = if (isRecording) Icons.Rounded.StopCircle else Icons.Rounded.AddCircleOutline,
                 enabled = !counting && !isGateJobRunning,
                 containerColor = if (isRecording) c.danger else c.primary,
                 contentColor = if (isRecording) Color.White else c.onPrimary,
@@ -297,7 +291,7 @@ fun HomeScreen(
             )
         }
 
-        // 3) Asymmetric 2-Column Bento Row: Night Guard + Last Video Replay/Result
+        // 3) Asymmetric 2-Column Bento Row: Night Guard + Last Replay / Settings
         Row(
             modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Max),
             horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -328,10 +322,9 @@ fun HomeScreen(
                     )
                 }
                 Text(
-                    if (status.armed) "تنبيه فوري بصورة عند أي حركة شخص." else "فعّل الحراسة ليلاً لحماية الزريبة.",
+                    if (status.armed) "تنبيه فوري بصورة عند دخول شخص." else "فعّل الحراسة ليلاً لحماية الزريبة.",
                     fontSize = 11.sp,
-                    color = c.textMuted,
-                    modifier = Modifier.weight(1f, fill = false)
+                    color = c.textMuted
                 )
                 Spacer(Modifier.weight(1f))
                 OutlinedButton(
@@ -352,21 +345,21 @@ fun HomeScreen(
                 }
             }
 
-            // Bento Card B: Replay Proof / Quick Live View
+            // Bento Card B: Replay Proof OR Guard Watchdog Shortcut
+            val hasReplay = gateJob != null && gateJob?.status == "done" && gateJob?.replayReady == true
             BarnCard(
                 modifier = Modifier.weight(1f).fillMaxHeight(),
                 contentPadding = PaddingValues(14.dp)
             ) {
-                val hasReplay = gateJob != null && gateJob?.status == "done" && gateJob?.replayReady == true
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Icon(
-                        imageVector = if (hasReplay) Icons.Rounded.PlayCircle else Icons.Rounded.Videocam,
+                        imageVector = if (hasReplay) Icons.Rounded.PlayCircle else Icons.Rounded.Security,
                         contentDescription = null,
                         tint = if (hasReplay) c.primary else c.sky,
                         modifier = Modifier.size(22.dp)
                     )
                     Text(
-                        if (hasReplay) "إعادة العدّ جاهزة" else "البث والمراقبة",
+                        if (hasReplay) "إعادة العدّ جاهزة" else "حارس الهاتف",
                         fontWeight = FontWeight.Bold,
                         fontSize = 14.sp,
                         color = c.textPrimary
@@ -374,8 +367,7 @@ fun HomeScreen(
                 }
                 Text(
                     if (hasReplay) "دخل ${gateJob!!.netEntered} خروف • شاهد المربعات والنقاط"
-                    else if (status.sheepIn > 0 || status.sheepOut > 0) "دخل ${status.sheepIn} • خرج ${status.sheepOut} • الصافي ${status.barnBalance}"
-                    else "شاهد الصورة الحية أو اختبر كاميرا البوابة.",
+                    else "استعمل هاتفاً قديماً في الحظيرة لإرسال صور السارق فوراً.",
                     fontSize = 11.sp,
                     color = c.textMuted
                 )
@@ -383,14 +375,14 @@ fun HomeScreen(
                 OutlinedButton(
                     onClick = {
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        if (hasReplay) vm.openGateReplay(gateJob!!) else onGoToLive(null)
+                        if (hasReplay) vm.openGateReplay(gateJob!!) else onGoToGuard()
                     },
                     modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 44.dp),
                     shape = RoundedCornerShape(12.dp),
                     border = BorderStroke(1.dp, if (hasReplay) c.primary else c.sky)
                 ) {
                     Text(
-                        if (hasReplay) "مشاهدة الفيديو" else "فتح البث",
+                        if (hasReplay) "مشاهدة الفيديو" else "فتح الحراسة",
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
                         color = if (hasReplay) c.primary else c.sky
@@ -399,7 +391,7 @@ fun HomeScreen(
             }
         }
 
-        // 4) Flock Trend Chart & Recent Ledger Card (when history exists)
+        // 4) Flock Trend Chart & Ledger
         if (flockHistory.isNotEmpty()) {
             BarnCard {
                 FlockTrendChart(entries = flockHistory, targetFlock = flockTarget)
@@ -423,59 +415,47 @@ fun HomeScreen(
             }
         }
 
-        // 5) My Cameras Section
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                "كاميراتي (${status.cameras.size})",
-                fontWeight = FontWeight.Bold,
-                fontSize = 16.sp,
-                color = c.textPrimary,
-                style = LocalTextStyle.current.tabular()
-            )
-            TextButton(
-                onClick = onGoToCameras,
-                modifier = Modifier.defaultMinSize(minHeight = 44.dp)
+        // 5) Connected External Cameras (only shown when actually healthy & configured!)
+        if (healthyCameras.isNotEmpty()) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp), tint = c.sky)
-                Spacer(Modifier.width(4.dp))
-                Text("ربط كاميرا", color = c.sky, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                Text(
+                    "الكاميرات المتصلة (${healthyCameras.size})",
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 16.sp,
+                    color = c.textPrimary
+                )
+                TextButton(onClick = onOpenSettings) {
+                    Text("إدارة الكاميرات", color = c.sky, fontSize = 12.sp)
+                }
             }
-        }
-
-        status.cameras.forEach { cam ->
-            BarnCard(modifier = Modifier.clickable { onGoToLive(cam.id) }) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(cam.name, fontWeight = FontWeight.Bold, fontSize = 15.sp, color = c.textPrimary)
-                        Text(
-                            "${friendlyRole(cam.role)} • ${friendlyStatus(cam.status)}",
-                            fontSize = 12.sp,
-                            color = c.textMuted,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (cam.role != "thief") {
-                            StatusBadgeChip(
-                                text = "${cam.liveSheep}",
-                                tint = c.sky.copy(alpha = 0.14f),
-                                ink = c.sky
+            healthyCameras.forEach { cam ->
+                BarnCard(modifier = Modifier.clickable { onGoToLive(cam.id) }) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(cam.name, fontWeight = FontWeight.Bold, fontSize = 15.sp, color = c.textPrimary)
+                            Text(
+                                "${friendlyRole(cam.role)} • ${friendlyStatus(cam.status)}",
+                                fontSize = 12.sp,
+                                color = c.textMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
-                        FilledTonalIconButton(
-                            onClick = { sheetCam = cam },
-                            modifier = Modifier.size(46.dp)
-                        ) {
-                            Icon(Icons.Rounded.Tune, contentDescription = "تحكم في ${cam.name}")
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (cam.role != "thief") {
+                                StatusBadgeChip(text = "${cam.liveSheep}", tint = c.sky.copy(alpha = 0.14f), ink = c.sky)
+                            }
+                            FilledTonalIconButton(onClick = { sheetCam = cam }, modifier = Modifier.size(46.dp)) {
+                                Icon(Icons.Rounded.Tune, contentDescription = "تحكم في ${cam.name}")
+                            }
                         }
                     }
                 }
@@ -485,7 +465,7 @@ fun HomeScreen(
         Spacer(Modifier.height(24.dp))
     }
 
-    // Unified Count Action Bottom Sheet (replaces crowded buttons!)
+    // Unified Count Action Sheet
     if (showCountSheet) {
         val countSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         ModalBottomSheet(
@@ -501,13 +481,18 @@ fun HomeScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text("اختر طريقة عدّ الأغنام", fontWeight = FontWeight.Bold, fontSize = 18.sp, color = c.textPrimary)
-                Text("كل الطرق تحافظ على الرصيد وتعمل بسلاسة عبر الإنترنت", fontSize = 12.sp, color = c.textMuted)
+                Text(
+                    if (useOnDeviceGate) "فيديو الدخول يعالج مباشرة على معالج هاتفك بسرعة وأوفلاين"
+                    else "فيديو الدخول يعالج عبر سيرفر Render السحابي",
+                    fontSize = 12.sp,
+                    color = c.textMuted
+                )
 
                 SheetActionItem(
                     icon = Icons.Rounded.VideoLibrary,
                     iconTint = c.primary,
                     title = "حساب فيديو دخول MP4",
-                    subtitle = "ارفع فيديو من الهاتف واضبط خط الباب بالسحب — دقة تصل إلى 100% مجاناً",
+                    subtitle = "اسحب خط الباب واضبط الاتجاه — يحسب الداخلين بالذكاء الاصطناعي مجاناً",
                     onClick = {
                         showCountSheet = false
                         videoPicker.launch("video/*")
@@ -519,7 +504,7 @@ fun HomeScreen(
                     iconTint = c.sky,
                     title = if (hasCountingSource) "تسجيل دخول الغنم من كاميرا الباب" else "تصوير فيديو دخول بكاميرا الهاتف",
                     subtitle = if (hasCountingSource) "يبدأ التسجيل من الكاميرا المربوطة ويحسب الداخلين عند الضغط انتهاء"
-                    else "صوّر دخول القطيع بهاتفك ثم اضبط الخط واحسب العدد",
+                    else "صوّر دخول القطيع بهاتفك ثم ارسم الخط واحسب العدد فوراً",
                     onClick = {
                         showCountSheet = false
                         if (hasCountingSource) {
@@ -536,8 +521,8 @@ fun HomeScreen(
                 SheetActionItem(
                     icon = Icons.Rounded.PhotoCamera,
                     iconTint = c.amber,
-                    title = if (hasCountingSource) "عدّ لقطة القطيع من الكاميرا (SAHI)" else "عدّ القطيع من صورة ثابتة (SAHI)",
-                    subtitle = "مناسب للقطيع الثابت داخل الحظيرة عبر GPU Modal السحابي",
+                    title = if (hasCountingSource) "عدّ لقطة القطيع من الكاميرا (SAHI)" else "عدّ القطيع الكبير من صورة (SAHI)",
+                    subtitle = "لقطيع متوقف داخل الزريبة (+100 رأس) عبر Modal GPU عند الطلب",
                     onClick = {
                         showCountSheet = false
                         if (hasCountingSource) {
@@ -551,7 +536,6 @@ fun HomeScreen(
         }
     }
 
-    // Target Flock Goal Dialog
     if (showTargetDialog) {
         var targetInput by remember(flockTarget) { mutableStateOf(if (flockTarget > 0) flockTarget.toString() else "31") }
         AlertDialog(
@@ -579,19 +563,14 @@ fun HomeScreen(
                 Button(onClick = {
                     vm.setFlockTarget(targetInput.toIntOrNull() ?: 0)
                     showTargetDialog = false
-                }) {
-                    Text("حفظ")
-                }
+                }) { Text("حفظ") }
             },
             dismissButton = {
-                TextButton(onClick = { showTargetDialog = false }) {
-                    Text("إلغاء")
-                }
+                TextButton(onClick = { showTargetDialog = false }) { Text("إلغاء") }
             }
         )
     }
 
-    // Per-Camera Bottom Sheet
     sheetCam?.let { currentCam ->
         val latest = status.cameras.find { it.id == currentCam.id } ?: currentCam
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -609,41 +588,6 @@ fun HomeScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text(latest.name, fontWeight = FontWeight.Bold, fontSize = 18.sp, color = c.textPrimary)
-                Text("اختر وظيفة هذه الكاميرا:", fontSize = 13.sp, color = c.textMuted)
-
-                listOf(
-                    Triple("gate", "عدّ دخول الباب بالفيديو (مجاني)", "يحسب صافي الداخلين من الباب ويطرح من خرج بدون Modal"),
-                    Triple("count", "عدّ القطيع بالصورة", "تعدّ الأغنام عند الضغط بدون استهلاك مستمر"),
-                    Triple("thief", "حراسة من السارق فقط", "تراقب طوال الوقت وتنبهك بصورة أي متسلل"),
-                    Triple("both", "عدّ + حراسة معاً", "تجمع بين الحراسة والعدّ في نفس الكاميرا"),
-                    Triple("off", "إيقاف هذه الكاميرا مؤقتاً", "لا تراقب ولا تحسب حتى تعيد تشغيلها")
-                ).forEach { (roleId, title, desc) ->
-                    val selected = latest.role == roleId
-                    Surface(
-                        onClick = { vm.setCameraRole(latest.id, roleId) },
-                        shape = RoundedCornerShape(14.dp),
-                        color = if (selected) c.successTint else c.cardAccent,
-                        border = BorderStroke(1.dp, if (selected) c.primary else c.border),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(14.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(title, fontWeight = FontWeight.Bold, fontSize = 14.sp, color = c.textPrimary)
-                                Text(desc, fontSize = 12.sp, color = c.textMuted)
-                            }
-                            if (selected) {
-                                Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = c.primary)
-                            }
-                        }
-                    }
-                }
-
-                HorizontalDivider(color = c.border)
-
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedButton(
                         onClick = { vm.toggleCameraArmed(latest.id, !latest.armed) },
@@ -659,27 +603,6 @@ fun HomeScreen(
                         modifier = Modifier.weight(1f).defaultMinSize(minHeight = 48.dp)
                     ) {
                         Text("فتح البث والحدود", fontSize = 12.sp)
-                    }
-                }
-
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedButton(
-                        onClick = { vm.resetCameraCounts(latest.id) },
-                        modifier = Modifier.weight(1f).defaultMinSize(minHeight = 48.dp)
-                    ) {
-                        Text("تصفير عدّاد البوابة", fontSize = 12.sp)
-                    }
-                    if (status.cameras.size > 1) {
-                        OutlinedButton(
-                            onClick = {
-                                vm.deleteCamera(latest.id)
-                                sheetCam = null
-                            },
-                            modifier = Modifier.weight(1f).defaultMinSize(minHeight = 48.dp),
-                            colors = ButtonDefaults.outlinedButtonColors(contentColor = c.danger)
-                        ) {
-                            Text("حذف الكاميرا", fontSize = 12.sp)
-                        }
                     }
                 }
             }

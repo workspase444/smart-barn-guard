@@ -17,7 +17,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
@@ -25,7 +24,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -35,13 +33,17 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.sheepguard.app.data.AppThemeMode
 import com.sheepguard.app.data.ConnectionMode
 import com.sheepguard.app.ui.MainViewModel
-import com.sheepguard.app.ui.screens.AlertsScreen
+import com.sheepguard.app.ui.components.BarnCard
+import com.sheepguard.app.ui.dialogs.SettingsBottomSheet
 import com.sheepguard.app.ui.screens.CamerasScreen
+import com.sheepguard.app.ui.screens.GuardScreen
 import com.sheepguard.app.ui.screens.HomeScreen
 import com.sheepguard.app.ui.screens.LiveScreen
 import com.sheepguard.app.ui.theme.BarnGuardTheme
@@ -102,7 +104,10 @@ fun SheepGuardApp(vm: MainViewModel, themeMode: AppThemeMode) {
     val counting by vm.countingOnDemand.collectAsState()
     val lastSyncTimeText by vm.lastSyncTimeText.collectAsState()
 
+    // 2 focused core tabs: 0 = العدّ (Counting), 1 = الحراسة (Guard & Alerts)
     var selectedTab by remember { mutableIntStateOf(0) }
+    var showSettingsSheet by remember { mutableStateOf(false) }
+    var externalModalMode by remember { mutableStateOf<String?>(null) } // "live" | "wizard" | null
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -131,8 +136,8 @@ fun SheepGuardApp(vm: MainViewModel, themeMode: AppThemeMode) {
         }
     }
 
-    LaunchedEffect(selectedTab) {
-        if (selectedTab == 1) vm.startLiveStream() else vm.stopLiveStream()
+    LaunchedEffect(externalModalMode) {
+        if (externalModalMode == "live") vm.startLiveStream() else vm.stopLiveStream()
     }
 
     val dotColor by animateColorAsState(
@@ -167,10 +172,10 @@ fun SheepGuardApp(vm: MainViewModel, themeMode: AppThemeMode) {
                                 maxLines = 1
                             )
                             val connText = if (connected) {
-                                val base = if (mode == ConnectionMode.LOCAL) "متصل بالبيت (Wi-Fi)" else "متصل بالإنترنت"
+                                val base = if (mode == ConnectionMode.LOCAL) "متصل (Wi-Fi)" else "متصل بالإنترنت"
                                 if (lastSyncTimeText.isNotEmpty()) "$base • $lastSyncTimeText" else base
                             } else {
-                                "جاري الاتصال..."
+                                "جاهز محلياً"
                             }
                             Text(
                                 text = connText,
@@ -201,23 +206,18 @@ fun SheepGuardApp(vm: MainViewModel, themeMode: AppThemeMode) {
                             tint = c.textMuted
                         )
                     }
-                    FilledTonalButton(
+                    IconButton(
                         onClick = {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            val next = if (mode == ConnectionMode.LOCAL) ConnectionMode.REMOTE else ConnectionMode.LOCAL
-                            vm.switchMode(next)
+                            showSettingsSheet = true
                         },
-                        modifier = Modifier.padding(end = 10.dp).defaultMinSize(minHeight = 40.dp),
-                        shape = RoundedCornerShape(12.dp),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                        modifier = Modifier.size(48.dp)
                     ) {
                         Icon(
-                            imageVector = if (mode == ConnectionMode.LOCAL) Icons.Rounded.Public else Icons.Rounded.Wifi,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
+                            imageVector = Icons.Rounded.Settings,
+                            contentDescription = "الإعدادات المتقدمة",
+                            tint = c.textPrimary
                         )
-                        Spacer(Modifier.width(6.dp))
-                        Text(if (mode == ConnectionMode.LOCAL) "إنترنت" else "Wi-Fi", fontSize = 12.sp)
                     }
                 }
             )
@@ -228,55 +228,52 @@ fun SheepGuardApp(vm: MainViewModel, themeMode: AppThemeMode) {
                 tonalElevation = 0.dp,
                 windowInsets = NavigationBarDefaults.windowInsets
             ) {
-                val tabs = listOf(
-                    Triple(0, Icons.Rounded.Home, "الرئيسية"),
-                    Triple(1, Icons.Rounded.Videocam, "البث"),
-                    Triple(2, Icons.Rounded.Notifications, "الإنذارات"),
-                    Triple(3, Icons.Rounded.AddAPhoto, "الكاميرات")
-                )
                 val thiefUnread = events.count { it.eventType == "thief_alert" }
-                tabs.forEach { (idx, icon, label) ->
-                    NavigationBarItem(
-                        selected = selectedTab == idx,
-                        onClick = {
-                            selectedTab = idx
-                            if (idx == 2) vm.refreshEvents()
-                        },
-                        icon = {
-                            if (idx == 2 && status.intruderActive) {
-                                BadgedBox(badge = { Badge(containerColor = c.danger) { Text("!") } }) {
-                                    Icon(icon, contentDescription = label, modifier = Modifier.size(22.dp))
-                                }
-                            } else if (idx == 2 && thiefUnread > 0) {
-                                BadgedBox(badge = {
-                                    Badge(containerColor = c.amber) {
-                                        Text(if (thiefUnread > 9) "9+" else "$thiefUnread", fontSize = 9.sp)
-                                    }
-                                }) {
-                                    Icon(icon, contentDescription = label, modifier = Modifier.size(22.dp))
-                                }
-                            } else {
-                                Icon(icon, contentDescription = label, modifier = Modifier.size(22.dp))
-                            }
-                        },
-                        label = {
-                            Text(
-                                label,
-                                fontSize = 11.sp,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        },
-                        colors = NavigationBarItemDefaults.colors(
-                            selectedIconColor = c.primary,
-                            selectedTextColor = c.primary,
-                            unselectedIconColor = c.textMuted,
-                            unselectedTextColor = c.textMuted,
-                            indicatorColor = c.primary.copy(alpha = 0.14f)
-                        )
+                NavigationBarItem(
+                    selected = selectedTab == 0,
+                    onClick = { selectedTab = 0 },
+                    icon = { Icon(Icons.Rounded.Home, contentDescription = "العدّ", modifier = Modifier.size(22.dp)) },
+                    label = { Text("العدّ", fontSize = 12.sp, maxLines = 1) },
+                    colors = NavigationBarItemDefaults.colors(
+                        selectedIconColor = c.primary,
+                        selectedTextColor = c.primary,
+                        unselectedIconColor = c.textMuted,
+                        unselectedTextColor = c.textMuted,
+                        indicatorColor = c.primary.copy(alpha = 0.14f)
                     )
-                }
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 1,
+                    onClick = {
+                        selectedTab = 1
+                        vm.refreshEvents()
+                    },
+                    icon = {
+                        if (status.intruderActive) {
+                            BadgedBox(badge = { Badge(containerColor = c.danger) { Text("!") } }) {
+                                Icon(Icons.Rounded.Shield, contentDescription = "الحراسة", modifier = Modifier.size(22.dp))
+                            }
+                        } else if (thiefUnread > 0) {
+                            BadgedBox(badge = {
+                                Badge(containerColor = c.amber) {
+                                    Text(if (thiefUnread > 9) "9+" else "$thiefUnread", fontSize = 9.sp)
+                                }
+                            }) {
+                                Icon(Icons.Rounded.Shield, contentDescription = "الحراسة", modifier = Modifier.size(22.dp))
+                            }
+                        } else {
+                            Icon(Icons.Rounded.Shield, contentDescription = "الحراسة", modifier = Modifier.size(22.dp))
+                        }
+                    },
+                    label = { Text("الحراسة والإنذار", fontSize = 12.sp, maxLines = 1) },
+                    colors = NavigationBarItemDefaults.colors(
+                        selectedIconColor = c.primary,
+                        selectedTextColor = c.primary,
+                        unselectedIconColor = c.textMuted,
+                        unselectedTextColor = c.textMuted,
+                        indicatorColor = c.primary.copy(alpha = 0.14f)
+                    )
+                )
             }
         }
     ) { padding ->
@@ -286,7 +283,6 @@ fun SheepGuardApp(vm: MainViewModel, themeMode: AppThemeMode) {
                 .padding(padding)
                 .padding(horizontal = 16.dp, vertical = 12.dp)
         ) {
-            // Peer tabs switch instantaneously without heavy slide (animate-expo guideline)
             when (selectedTab) {
                 0 -> HomeScreen(
                     vm = vm,
@@ -294,21 +290,64 @@ fun SheepGuardApp(vm: MainViewModel, themeMode: AppThemeMode) {
                     counting = counting,
                     onGoToLive = { camId ->
                         if (camId != null) vm.selectCamera(camId)
+                        externalModalMode = "live"
+                    },
+                    onGoToGuard = {
+                        vm.refreshEvents()
                         selectedTab = 1
                     },
-                    onGoToAlerts = {
-                        vm.refreshEvents()
-                        selectedTab = 2
-                    },
-                    onGoToCameras = { selectedTab = 3 }
+                    onOpenSettings = { showSettingsSheet = true }
                 )
-                1 -> LiveScreen(vm = vm, status = status, counting = counting)
-                2 -> AlertsScreen(events = events, vm = vm)
-                else -> CamerasScreen(
+                else -> GuardScreen(
                     vm = vm,
                     status = status,
-                    onDoneGoLive = { selectedTab = 1 }
+                    events = events
                 )
+            }
+        }
+    }
+
+    if (showSettingsSheet) {
+        SettingsBottomSheet(
+            vm = vm,
+            status = status,
+            onOpenLiveWizard = { externalModalMode = "wizard" },
+            onDismiss = { showSettingsSheet = false }
+        )
+    }
+
+    externalModalMode?.let { m ->
+        Dialog(
+            onDismissRequest = { externalModalMode = null },
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            BarnCard(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .fillMaxHeight(0.90f)
+                    .padding(horizontal = 12.dp),
+                containerColor = c.canvas
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(selected = m == "wizard", onClick = { externalModalMode = "wizard" }, label = { Text("ربط كاميرا") })
+                        FilterChip(selected = m == "live", onClick = { externalModalMode = "live" }, label = { Text("البث المباشر") })
+                    }
+                    IconButton(onClick = { externalModalMode = null }) {
+                        Icon(Icons.Rounded.Close, contentDescription = "إغلاق")
+                    }
+                }
+                Box(modifier = Modifier.weight(1f)) {
+                    if (m == "live") {
+                        LiveScreen(vm = vm, status = status, counting = counting)
+                    } else {
+                        CamerasScreen(vm = vm, status = status, onDoneGoLive = { externalModalMode = "live" })
+                    }
+                }
             }
         }
     }

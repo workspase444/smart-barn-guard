@@ -133,7 +133,15 @@ fun GateReplayDialog(
                     Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
                 }
                 Spacer(Modifier.width(6.dp))
-                Text(if (saving) "جاري تنزيل وحفظ الفيديو..." else "حفظ الفيديو في المعرض (MP4)", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                Text(
+                    when {
+                        saving -> "جاري الحفظ..."
+                        job.onDevice -> "حفظ لقطة النتيجة في المعرض"
+                        else -> "حفظ الفيديو في المعرض (MP4)"
+                    },
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
             }
 
             Button(

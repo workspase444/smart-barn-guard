@@ -169,37 +169,36 @@ fun FlockTrendChart(
             }
         }
 
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(112.dp)
-        ) {
-            Canvas(modifier = Modifier.fillMaxSize().padding(horizontal = 8.dp, vertical = 10.dp)) {
-                val w = size.width
-                val h = size.height
-                if (w <= 4f || h <= 4f) return@Canvas
+        if (points.size >= 2) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(104.dp)
+            ) {
+                Canvas(modifier = Modifier.fillMaxSize().padding(horizontal = 8.dp, vertical = 10.dp)) {
+                    val w = size.width
+                    val h = size.height
+                    if (w <= 4f || h <= 4f) return@Canvas
 
-                val stepX = if (points.size > 1) w / (points.size - 1).toFloat() else w * 0.5f
+                    val stepX = w / (points.size - 1).toFloat()
 
-                // Baseline & Target dashed reference line (accessible without relying on color alone)
-                if (targetFlock > 0) {
-                    val ty = h - (targetFlock.toFloat() / maxCount.toFloat()).coerceIn(0f, 1f) * h
-                    drawLine(
-                        color = c.amber.copy(alpha = 0.75f),
-                        start = Offset(0f, ty),
-                        end = Offset(w, ty),
-                        strokeWidth = 2.dp.toPx(),
-                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 8f), 0f)
-                    )
-                }
+                    if (targetFlock > 0) {
+                        val ty = h - (targetFlock.toFloat() / maxCount.toFloat()).coerceIn(0f, 1f) * h
+                        drawLine(
+                            color = c.amber.copy(alpha = 0.75f),
+                            start = Offset(0f, ty),
+                            end = Offset(w, ty),
+                            strokeWidth = 2.dp.toPx(),
+                            pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 8f), 0f)
+                        )
+                    }
 
-                val coords = points.mapIndexed { idx, entry ->
-                    val x = if (points.size == 1) w * 0.5f else idx * stepX
-                    val y = h - (entry.count.toFloat() / maxCount.toFloat()).coerceIn(0.05f, 1f) * h
-                    Offset(x, y)
-                }
+                    val coords = points.mapIndexed { idx, entry ->
+                        val x = idx * stepX
+                        val y = h - (entry.count.toFloat() / maxCount.toFloat()).coerceIn(0.05f, 1f) * h
+                        Offset(x, y)
+                    }
 
-                if (coords.size >= 2) {
                     val linePath = Path().apply {
                         moveTo(coords.first().x, coords.first().y)
                         for (i in 1 until coords.size) lineTo(coords[i].x, coords[i].y)
@@ -223,33 +222,59 @@ fun FlockTrendChart(
                         color = c.primary,
                         style = Stroke(width = 3.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
                     )
-                }
 
-                // Points: highlight drops below target (> 0) with danger outer halo
-                coords.forEachIndexed { idx, pt ->
-                    val entry = points[idx]
-                    val isDrop = targetFlock > 0 && entry.count < targetFlock
-                    val dotColor = if (isDrop) c.danger else c.primary
-                    drawCircle(color = c.card, radius = 6.dp.toPx(), center = pt)
-                    drawCircle(color = dotColor, radius = 4.2.dp.toPx(), center = pt)
+                    coords.forEachIndexed { idx, pt ->
+                        val entry = points[idx]
+                        val isDrop = targetFlock > 0 && entry.count < targetFlock
+                        val dotColor = if (isDrop) c.danger else c.primary
+                        drawCircle(color = c.card, radius = 6.dp.toPx(), center = pt)
+                        drawCircle(color = dotColor, radius = 4.2.dp.toPx(), center = pt)
+                    }
                 }
             }
-        }
 
-        // Accessible numeric strip matching each point
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            points.forEach { item ->
-                val isDrop = targetFlock > 0 && item.count < targetFlock
-                Text(
-                    text = if (isDrop) "↓${item.count}" else "${item.count}",
-                    fontSize = 11.sp,
-                    fontWeight = if (isDrop) FontWeight.Bold else FontWeight.Medium,
-                    color = if (isDrop) c.danger else c.textMuted,
-                    style = LocalTextStyle.current.tabular()
-                )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                points.forEach { item ->
+                    val isDrop = targetFlock > 0 && item.count < targetFlock
+                    Text(
+                        text = if (isDrop) "↓${item.count}" else "${item.count}",
+                        fontSize = 11.sp,
+                        fontWeight = if (isDrop) FontWeight.Bold else FontWeight.Medium,
+                        color = if (isDrop) c.danger else c.textMuted,
+                        style = LocalTextStyle.current.tabular()
+                    )
+                }
+            }
+        } else {
+            val only = points.first()
+            val isDrop = targetFlock > 0 && only.count < targetFlock
+            Surface(
+                color = if (isDrop) c.dangerTint else c.successTint,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        only.label.ifBlank { "أحدث عملية عدّ" },
+                        fontSize = 12.sp,
+                        color = if (isDrop) c.dangerInk else c.successInk,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Text(
+                        "${only.count} خروف",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (isDrop) c.dangerInk else c.successInk,
+                        style = LocalTextStyle.current.tabular()
+                    )
+                }
             }
         }
     }

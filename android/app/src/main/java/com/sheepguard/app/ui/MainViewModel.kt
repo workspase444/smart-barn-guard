@@ -24,6 +24,8 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.sheepguard.app.ai.OnDeviceDetector
+import com.sheepguard.app.ai.OnDeviceGateProcessor
 import com.sheepguard.app.data.AppThemeMode
 import com.sheepguard.app.data.CameraPreset
 import com.sheepguard.app.data.CameraTestResult
@@ -52,6 +54,23 @@ import java.io.File
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val prefs = application.getSharedPreferences("sheep_guard_prefs", Context.MODE_PRIVATE)
     private val client = ServerClient()
+    private val onDeviceDetector = OnDeviceDetector(application)
+
+    private val _useOnDeviceGate = MutableStateFlow(prefs.getBoolean("use_on_device_gate", true))
+    val useOnDeviceGate: StateFlow<Boolean> = _useOnDeviceGate.asStateFlow()
+
+    private val _watchdogActive = MutableStateFlow(false)
+    val watchdogActive: StateFlow<Boolean> = _watchdogActive.asStateFlow()
+
+    private val _watchdogPersonCount = MutableStateFlow(0)
+    val watchdogPersonCount: StateFlow<Int> = _watchdogPersonCount.asStateFlow()
+
+    private val _watchdogLastUploadAt = MutableStateFlow("")
+    val watchdogLastUploadAt: StateFlow<String> = _watchdogLastUploadAt.asStateFlow()
+
+    private var watchdogConsecutive = 0
+    private var watchdogLastSentMs = 0L
+    private var watchdogInFlight = false
 
     private val defaultLocalUrl = if (
         Build.FINGERPRINT.contains("generic", ignoreCase = true) ||
@@ -711,15 +730,116 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         val pending = _pendingGateVideo.value ?: return
         _pendingGateVideo.value = null
-        uploadGateVideoUri(
-            uri = pending.uri,
-            gateStart = startPt,
-            gateEnd = endPt,
-            inDirection = inDirection,
-            oneWay = oneWay,
-            highAccuracy = highAccuracy,
-            camId = null
-        )
+        if (_useOnDeviceGate.value) {
+            runOnDeviceGateCount(
+                uri = pending.uri,
+                gateStart = startPt,
+                gateEnd = endPt,
+                inDirection = inDirection,
+                oneWay = oneWay,
+                highAccuracy = highAccuracy
+            )
+        } else {
+            uploadGateVideoUri(
+                uri = pending.uri,
+                gateStart = startPt,
+                gateEnd = endPt,
+                inDirection = inDirection,
+                oneWay = oneWay,
+                highAccuracy = highAccuracy,
+                camId = null
+            )
+        }
+    }
+
+    private fun runOnDeviceGateCount(
+        uri: Uri,
+        gateStart: NormPoint,
+        gateEnd: NormPoint,
+        inDirection: String,
+        oneWay: Boolean,
+        highAccuracy: Boolean
+    ) {
+        gateJobPoll?.cancel()
+        viewModelScope.launch(Dispatchers.IO) {
+            _activeGateJob.value = GateJobStatus(
+                jobId = "local_init",
+                status = "running",
+                progress = 2,
+                highAccuracy = highAccuracy,
+                onDevice = true,
+                message = "جاري تشغيل نموذج الذكاء على الهاتف مباشرة..."
+            )
+            val res = OnDeviceGateProcessor.processVideoUri(
+                context = getApplication(),
+                detector = onDeviceDetector,
+                uri = uri,
+                gateStart = gateStart,
+                gateEnd = gateEnd,
+                inDirection = inDirection,
+                oneWay = oneWay,
+                highAccuracy = highAccuracy,
+                onProgress = { done, total, sIn, sOut, elapsed ->
+                    val net = maxOf(0, sIn - sOut)
+                    val pct = if (total > 0) ((done * 100) / total).coerceIn(3, 99) else 50
+                    _activeGateJob.value = GateJobStatus(
+                        jobId = "local_running",
+                        status = "running",
+                        progress = pct,
+                        framesDone = done,
+                        framesTotal = total,
+                        sheepIn = sIn,
+                        sheepOut = sOut,
+                        netEntered = net,
+                        elapsedSec = elapsed,
+                        highAccuracy = highAccuracy,
+                        onDevice = true,
+                        message = "على الهاتف ($pct%): دخل $sIn • الصافي $net"
+                    )
+                }
+            )
+            if (res == null) {
+                _activeGateJob.value = null
+                _toastMessage.value = "تعذّرت قراءة إطارات الفيديو على الهاتف"
+                return@launch
+            }
+            val doneJob = GateJobStatus(
+                jobId = res.jobId,
+                status = "done",
+                progress = 100,
+                framesDone = res.framesDone,
+                framesTotal = res.framesTotal,
+                sheepIn = res.sheepIn,
+                sheepOut = res.sheepOut,
+                netEntered = res.netEntered,
+                elapsedSec = res.elapsedSec,
+                bindCamera = false,
+                highAccuracy = highAccuracy,
+                onDevice = true,
+                localReplayDir = res.replayDir.absolutePath,
+                replayReady = res.replayDir.listFiles()?.isNotEmpty() == true,
+                message = "تم الحساب على الهاتف (${res.elapsedSec} ث): دخل ${res.netEntered} خروف"
+            )
+            _activeGateJob.value = doneJob
+            _status.value = _status.value.copy(
+                liveSheep = res.netEntered,
+                sheepIn = res.sheepIn,
+                sheepOut = res.sheepOut,
+                barnBalance = res.netEntered
+            )
+            appendHistoryEntry(
+                count = res.netEntered,
+                sheepIn = res.sheepIn,
+                sheepOut = res.sheepOut,
+                sourceKind = "video",
+                label = "عدّ مباشر على الهاتف (${res.elapsedSec}ث)"
+            )
+            showGateDoneNotification(doneJob.message)
+            _toastMessage.value = doneJob.message
+            if (doneJob.replayReady) {
+                openGateReplay(doneJob)
+            }
+        }
     }
 
     fun uploadGateVideoUri(
@@ -850,16 +970,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val speed = if (_replaySlow.value) 0.5f else 1.0f
         replayStreamJob?.cancel()
         replayStreamJob = viewModelScope.launch(Dispatchers.IO) {
-            while (isActive && _replayJob.value != null && !_replayPaused.value) {
-                client.streamGateReplay(
-                    baseUrl = base,
-                    jobId = job.jobId,
-                    speed = speed,
-                    isActive = { isActive && _replayJob.value != null && !_replayPaused.value },
-                    onFrame = { bmp -> _replayFrame.value = bmp },
-                    onError = { }
-                )
-                delay(500)
+            val localDirPath = job.localReplayDir
+            if (job.onDevice && !localDirPath.isNullOrBlank()) {
+                val files = File(localDirPath).listFiles { f -> f.name.endsWith(".jpg") }
+                    ?.sortedBy { it.name }
+                    ?: emptyList()
+                if (files.isEmpty()) return@launch
+                val frameDelayMs = if (_replaySlow.value) 170L else 85L
+                var idx = 0
+                while (isActive && _replayJob.value != null && !_replayPaused.value) {
+                    val f = files[idx % files.size]
+                    val bmp = android.graphics.BitmapFactory.decodeFile(f.absolutePath)
+                    if (bmp != null) _replayFrame.value = bmp
+                    idx = (idx + 1) % files.size
+                    delay(if (idx == 0) 650L else frameDelayMs)
+                }
+            } else {
+                while (isActive && _replayJob.value != null && !_replayPaused.value) {
+                    client.streamGateReplay(
+                        baseUrl = base,
+                        jobId = job.jobId,
+                        speed = speed,
+                        isActive = { isActive && _replayJob.value != null && !_replayPaused.value },
+                        onFrame = { bmp -> _replayFrame.value = bmp },
+                        onError = { }
+                    )
+                    delay(500)
+                }
             }
         }
     }
@@ -1020,6 +1157,75 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _toastMessage.value = null
     }
 
+    fun setUseOnDeviceGate(enabled: Boolean) {
+        _useOnDeviceGate.value = enabled
+        prefs.edit().putBoolean("use_on_device_gate", enabled).apply()
+        _toastMessage.value = if (enabled) "تم تفعيل التحليل السريع على الهاتف" else "تم التحويل للتحليل عبر السحابة"
+    }
+
+    fun setWatchdogActive(enabled: Boolean) {
+        _watchdogActive.value = enabled
+        watchdogConsecutive = 0
+        if (!enabled) _watchdogPersonCount.value = 0
+    }
+
+    fun analyzeWatchdogBitmap(bmp: Bitmap) {
+        if (!_watchdogActive.value || watchdogInFlight) return
+        watchdogInFlight = true
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val dets = onDeviceDetector.detect(
+                    bitmap = bmp,
+                    sheepConf = 0.25f,
+                    personConf = 0.42f,
+                    iouThreshold = 0.55f,
+                    targetClasses = intArrayOf(0)
+                )
+                val count = dets.size
+                _watchdogPersonCount.value = count
+                if (count > 0) {
+                    watchdogConsecutive += 1
+                    val nowMs = System.currentTimeMillis()
+                    if (watchdogConsecutive >= 2 && (nowMs - watchdogLastSentMs) >= 15_000L) {
+                        watchdogLastSentMs = nowMs
+                        val mutable = bmp.copy(Bitmap.Config.ARGB_8888, true)
+                        val canvas = android.graphics.Canvas(mutable)
+                        val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                            color = android.graphics.Color.RED
+                            strokeWidth = 5f
+                            style = android.graphics.Paint.Style.STROKE
+                        }
+                        dets.forEach { d ->
+                            canvas.drawRect(d.left, d.top, d.right, d.bottom, paint)
+                        }
+                        val bos = java.io.ByteArrayOutputStream()
+                        mutable.compress(Bitmap.CompressFormat.JPEG, 82, bos)
+                        mutable.recycle()
+
+                        val ok = runCatching {
+                            client.pushEdgeIntruderAlert(
+                                baseUrl = activeBaseUrl(),
+                                jpegBytes = bos.toByteArray(),
+                                cameraName = "هاتف الحراسة",
+                                intruderCount = count
+                            )
+                        }.getOrDefault(false)
+                        if (ok) {
+                            val fmt = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault())
+                            _watchdogLastUploadAt.value = fmt.format(java.util.Date())
+                            refreshEvents()
+                        }
+                    }
+                } else {
+                    watchdogConsecutive = 0
+                }
+            } catch (_: Exception) {
+            } finally {
+                watchdogInFlight = false
+            }
+        }
+    }
+
     fun setThemeMode(mode: AppThemeMode) {
         _themeMode.value = mode
         prefs.edit().putString("theme_mode", mode.name).apply()
@@ -1112,9 +1318,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun saveGateReplayToGallery(jobId: String) {
         if (_savingReplay.value) return
         val base = activeBaseUrl()
+        val job = _replayJob.value
         _savingReplay.value = true
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                if (job?.onDevice == true && !job.localReplayDir.isNullOrBlank()) {
+                    val lastFrame = File(job.localReplayDir).listFiles { f -> f.name.endsWith(".jpg") }
+                        ?.maxByOrNull { it.name }
+                    val bmp = lastFrame?.let { android.graphics.BitmapFactory.decodeFile(it.absolutePath) }
+                    if (bmp != null) {
+                        saveSnapshotToGallery(bmp, "gate_${job.netEntered}")
+                        bmp.recycle()
+                    } else {
+                        _toastMessage.value = "لا توجد لقطة محفوظة"
+                    }
+                    return@launch
+                }
                 val bytes = client.downloadGateReplayBytes(base, jobId)
                 if (bytes == null || bytes.isEmpty()) {
                     _toastMessage.value = "تعذّر تنزيل فيديو الإعادة"
@@ -1291,6 +1510,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         stopLiveStream()
+        onDeviceDetector.close()
         reconnectJob?.cancel()
         webSocket?.close(1000, "cleared")
         super.onCleared()

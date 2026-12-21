@@ -195,54 +195,64 @@ class SceneTracker:
         matched_det = set()
         matched_trk = set()
 
-        track_ids = list(self._tracks.keys())
-        # Greedy matching by IoU + velocity-predicted centroid proximity (with area-ratio guard)
-        pairs: List[Tuple[float, int, int]] = []
-        for tid in track_ids:
-            trk = self._tracks[tid]
-            trk_area = max(1, (trk.bbox[2] - trk.bbox[0]) * (trk.bbox[3] - trk.bbox[1]))
-            lookahead = min(3, trk.missed_frames + 1)
-            pred_cx = trk.cx_norm + trk.vx_norm * lookahead
-            pred_cy = trk.cy_norm + trk.vy_norm * lookahead
-            for di, det in enumerate(detections):
-                if det.class_id != trk.class_id:
+        def _associate_stage(cand_det_indices: List[int], min_iou: float, max_dist: float) -> None:
+            pairs: List[Tuple[float, int, int]] = []
+            for tid, trk in self._tracks.items():
+                if tid in matched_trk:
                     continue
-                det_area = max(1, (det.bbox[2] - det.bbox[0]) * (det.bbox[3] - det.bbox[1]))
-                area_ratio = det_area / float(trk_area)
-                iou_val = _iou(trk.bbox, det.bbox)
-                raw_dist = math.hypot(det.cx_norm - trk.cx_norm, det.cy_norm - trk.cy_norm)
-                pred_dist = math.hypot(det.cx_norm - pred_cx, det.cy_norm - pred_cy)
-                dist = min(raw_dist, pred_dist)
-                max_dist = 0.22
-                if iou_val >= 0.14 or (dist <= max_dist and 0.38 <= area_ratio <= 2.6):
-                    score = iou_val + max(0.0, 0.22 - dist)
-                    pairs.append((score, tid, di))
+                trk_area = max(1, (trk.bbox[2] - trk.bbox[0]) * (trk.bbox[3] - trk.bbox[1]))
+                lookahead = min(4, trk.missed_frames + 1)
+                pred_cx = trk.cx_norm + trk.vx_norm * lookahead
+                pred_cy = trk.cy_norm + trk.vy_norm * lookahead
+                for di in cand_det_indices:
+                    if di in matched_det:
+                        continue
+                    det = detections[di]
+                    if det.class_id != trk.class_id:
+                        continue
+                    det_area = max(1, (det.bbox[2] - det.bbox[0]) * (det.bbox[3] - det.bbox[1]))
+                    area_ratio = det_area / float(trk_area)
+                    iou_val = _iou(trk.bbox, det.bbox)
+                    raw_dist = math.hypot(det.cx_norm - trk.cx_norm, det.cy_norm - trk.cy_norm)
+                    pred_dist = math.hypot(det.cx_norm - pred_cx, det.cy_norm - pred_cy)
+                    dist = min(raw_dist, pred_dist)
+                    if iou_val >= min_iou or (dist <= max_dist and 0.35 <= area_ratio <= 2.85):
+                        score = iou_val + max(0.0, max_dist - dist)
+                        pairs.append((score, tid, di))
 
-        pairs.sort(key=lambda x: x[0], reverse=True)
-        for _, tid, di in pairs:
-            if tid in matched_trk or di in matched_det:
-                continue
-            matched_trk.add(tid)
-            matched_det.add(di)
-            det = detections[di]
-            trk = self._tracks[tid]
-            trk.prev_cx_norm = trk.cx_norm
-            trk.prev_cy_norm = trk.cy_norm
-            trk.prev_gate_y_norm = trk.gate_y_norm
-            step_frames = max(1, trk.missed_frames + 1)
-            inst_vx = (det.cx_norm - trk.cx_norm) / step_frames
-            inst_vy = (det.cy_norm - trk.cy_norm) / step_frames
-            trk.vx_norm = 0.65 * inst_vx + 0.35 * trk.vx_norm
-            trk.vy_norm = 0.65 * inst_vy + 0.35 * trk.vy_norm
-            trk.bbox = det.bbox
-            trk.cx_norm = det.cx_norm
-            trk.cy_norm = det.cy_norm
-            trk.foot_x_norm = det.foot_x_norm
-            trk.foot_y_norm = det.foot_y_norm
-            trk.gate_y_norm = max(0.0, det.cy_norm - 0.44 * max(0.0, det.foot_y_norm - det.cy_norm))
-            trk.confidence = det.confidence
-            trk.last_seen = now
-            trk.missed_frames = 0
+            pairs.sort(key=lambda x: x[0], reverse=True)
+            for _, tid, di in pairs:
+                if tid in matched_trk or di in matched_det:
+                    continue
+                matched_trk.add(tid)
+                matched_det.add(di)
+                det = detections[di]
+                trk = self._tracks[tid]
+                trk.prev_cx_norm = trk.cx_norm
+                trk.prev_cy_norm = trk.cy_norm
+                trk.prev_gate_y_norm = trk.gate_y_norm
+                step_frames = max(1, trk.missed_frames + 1)
+                inst_vx = (det.cx_norm - trk.cx_norm) / step_frames
+                inst_vy = (det.cy_norm - trk.cy_norm) / step_frames
+                trk.vx_norm = 0.65 * inst_vx + 0.35 * trk.vx_norm
+                trk.vy_norm = 0.65 * inst_vy + 0.35 * trk.vy_norm
+                trk.bbox = det.bbox
+                trk.cx_norm = det.cx_norm
+                trk.cy_norm = det.cy_norm
+                trk.foot_x_norm = det.foot_x_norm
+                trk.foot_y_norm = det.foot_y_norm
+                trk.gate_y_norm = max(0.0, det.cy_norm - 0.44 * max(0.0, det.foot_y_norm - det.cy_norm))
+                trk.confidence = det.confidence
+                trk.last_seen = now
+                trk.missed_frames = 0
+
+        # ByteTrack-style Two-Stage Association:
+        # Stage 1 matches strong confident detections; Stage 2 recovers occluded tracks via weaker boxes.
+        high_det = [i for i, d in enumerate(detections) if d.confidence >= 0.30]
+        low_det = [i for i, d in enumerate(detections) if d.confidence < 0.30]
+        _associate_stage(high_det, min_iou=0.14, max_dist=0.22)
+        if low_det:
+            _associate_stage(low_det, min_iou=0.18, max_dist=0.15)
 
         # Age unmatched tracks
         to_delete = []
